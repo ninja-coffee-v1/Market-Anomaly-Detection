@@ -49,8 +49,18 @@ An alert raised at second *t* is evaluated against what happens in the window
 
 - A feature at time *t* uses only rows at or before *t*.
 - Labels use only rows after *t*.
-- Any feature or label window that spans a recording gap, or contains an
-  excluded row, is dropped. A window never reaches across a gap.
+- **Gaps and warm-ups:** a window never reaches across a recording gap or into
+  a restart warm-up. A window that would do so is dropped.
+- **Stall copies (`repeated` rows) are neutralised, not dropped.**
+  - Inside a window, repeated rows keep the last real book state (carried
+    forward), and their copied flows are set to zero.
+  - Window totals therefore stay correct:
+    - the catch-up row after a stall contains the stall's real trades (volume
+      then matches Coinbase to within 0.3%);
+    - the next real snapshot captures the book's net change over the stall.
+  - What's lost is the detail of what happened *within* a stall.
+- **Excluded rows (warm-up or repeated) are never scored or evaluated
+  themselves.**
 - Everything fitted to data is fitted on the training period only, then frozen:
   normalisation, thresholds (including the burst threshold) and model
   parameters.
@@ -146,3 +156,4 @@ isn't a success criterion.
 | Date | Change | Reason |
 |---|---|---|
 | 2026-11-24 | First version | — |
+| 2026-11-24 | Stall copies inside a window are neutralised instead of the whole window being dropped. Made before any features or results existed. | Recorder stalls start every 129 rows (median), so the original rule kept only 49% of BTC rows with 30 s features and 30 s labels (29% with 60 s features). Stalls are also more frequent in busy minutes (66% of the busiest fifth contain one, against 40% of the quietest), so the original rule would have removed volatile periods preferentially and biased the main target. |
