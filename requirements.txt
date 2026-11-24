@@ -1,3 +1,15 @@
-kaggle>=2.0
-six  # kaggle 2.2.5 imports it but doesn't declare it as a dependency
-duckdb>=1.1
+# Pinned so results are reproducible. Install with:
+#   python -m venv .venv && .venv\Scripts\python -m pip install -r requirements.txt
+
+# Data download and storage
+kaggle==2.2.5
+six==1.17.0  # kaggle 2.2.5 imports it but doesn't declare it as a dependency
+duckdb==2.0.1
+
+# Analysis and models
+numpy==2.5.5
+pandas==3.1.1
+scipy==1.18.1
+scikit-learn==1.9.1
+statsmodels==0.15.0
+matplotlib==3.11.2

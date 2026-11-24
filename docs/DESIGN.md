@@ -1,0 +1,148 @@
+# Study design
+
+Written before any modelling or evaluation results existed, and committed to
+git so the timestamp shows the targets, data split and success criteria were
+fixed in advance. Any later change is recorded in the change log at the bottom,
+with the reason for it.
+
+## Question
+
+Do unusual states of the order book (spikes in order-flow imbalance, liquidity
+holes, bursts of cancellations) systematically come before short-horizon
+volatility bursts or price moves?
+
+## Data
+
+- **Main dataset:** Coinbase limit order book data, 1-second snapshots with 15
+  levels per side, 2021-04-07 11:32 to 2021-04-19 09:54 UTC. It's the Kaggle
+  dataset `martinsn/high-frequency-crypto-limit-order-book-data`, recorded with
+  `sadighian/crypto-rl`.
+- **Coins:** BTC-USD first. ETH-USD and ADA-USD are added once the full pipeline
+  works on BTC, as a cross-asset check.
+- **Data quality** is checked by the scripts in `src/checks/`. Prices, clock and
+  traded volume are validated against Coinbase's official 1-minute candles:
+  prices to 0.0 bp (median), volume to within 0.3% after corrections.
+  Recording artefacts are flagged in `src/ingest/load.py`, and flagged rows are
+  excluded from training, evaluation and anomaly injection:
+  - restart warm-ups (60 rows after each recorder restart);
+  - stall duplicates: the recorder repeats its last snapshot for about 10 s,
+    affecting 7.5% of BTC rows.
+- **Known limits of the flow columns:** the per-level `market_notional` and
+  `cancel_notional` columns miss most activity at levels that are emptied within
+  the second. Trade flow therefore uses `buys`/`sells`, which match Coinbase,
+  and OFI is computed from changes in book state (Cont, Kukanov & Stoikov 2014).
+
+## Targets
+
+An alert raised at second *t* is evaluated against what happens in the window
+(*t*, *t* + *h*]:
+
+| Target | Definition |
+|---|---|
+| **Volatility** | Realised volatility: the square root of the sum of squared 1-second log returns of the mid-price over the window. A **volatility burst** is a window in the top 1% of forward realised volatility, with the 1% threshold computed on the training period only. |
+| **Direction** | The sign of the mid-price change over the window. Windows with no change are excluded from direction metrics. |
+
+- **Horizon:** *h* = **30 s** is the main horizon. 10 s and 60 s are reported as
+  robustness checks only. Conclusions are drawn from 30 s.
+
+## No lookahead
+
+- A feature at time *t* uses only rows at or before *t*.
+- Labels use only rows after *t*.
+- Any feature or label window that spans a recording gap, or contains an
+  excluded row, is dropped. A window never reaches across a gap.
+- Everything fitted to data is fitted on the training period only, then frozen:
+  normalisation, thresholds (including the burst threshold) and model
+  parameters.
+- `tests/` will include automated checks for lookahead.
+
+## Data split
+
+The split is chronological. Nothing is shuffled.
+
+| Set | Period (UTC) | Purpose |
+|---|---|---|
+| Train | 2021-04-07 11:32 – 04-13 23:59 | Fit models, normalisation and thresholds |
+| Validation | 04-14 00:00 – 04-15 23:59 | Choose hyperparameters and alert thresholds |
+| Test | 04-16 00:00 – 04-19 09:54 | **Used once**, for the final results |
+
+The test period contains the 18 April crash, the biggest event in the dataset.
+Models never see it during training, which matches real-world use. Test results
+will be reported both with and without 18 April, so a single day can't drive
+the conclusion.
+
+## Evaluation
+
+- **Alert budget.** Every model is set to the same average number of alerts:
+  **10 per day on the validation period**. Models are compared at equal alert
+  rates, not at thresholds each one chose for itself.
+- **Synthetic anomalies.** Controlled anomalies are injected into clean
+  stretches of the validation and test data, at known times and a range of
+  strengths:
+  - depth withdrawal;
+  - trade bursts;
+  - collapse of the best level's liquidity;
+  - price discontinuities.
+
+  Reported: precision, recall and F1 at the alert budget, broken down by
+  strength; and the false-alarm rate per day on uninjected data.
+- **Natural events.**
+  - *Lift:* the chance of a volatility burst after an alert, divided by the
+    chance of a burst at any moment.
+  - *Lead time:* how far ahead of each burst the alerts come (histogram).
+  - *Direction:* the hit rate after alerts.
+  - Confidence intervals use a **block bootstrap** with one-hour blocks. This
+    resamples whole hours, so neighbouring seconds, which are correlated, stay
+    together.
+- **Baselines** that every model must beat:
+  - random alerts at the same rate;
+  - a naive "largest z-score" heuristic.
+- **Speed:** p50 and p99 time to score one snapshot, measured in the replay
+  loop on a single consumer PC.
+
+## Model ladder
+
+Each step is reported, including steps that don't improve on the one before:
+
+1. rolling z-score / MAD thresholds per feature;
+2. Isolation Forest;
+3. Bayesian online changepoint detection;
+4. a small autoencoder or VAE over sliding windows.
+
+## Success criteria (fixed in advance)
+
+| | Criterion |
+|---|---|
+| S1 | At the alert budget, recall of at least **50% on medium-strength injected anomalies**, getting worse gradually (not suddenly) as strength decreases. |
+| S2 | Volatility lift of at least **2**, with a 95% confidence interval that excludes 1, on the test period. It must also hold with 18 April excluded. |
+| S3 | Both baselines are beaten, by a margin outside their confidence intervals. |
+| S4 | p99 scoring time under **100 ms** per snapshot. |
+| S5 | The deep model counts as worthwhile only if it beats the best simple model on S1 and S2 by a margin outside the confidence intervals. |
+
+**Direction is exploratory.** We expect no reliable direction signal: anomalies
+aren't obviously directional, and short-horizon direction is close to a coin
+toss. A hit rate significantly above 50% would be reported as a finding, but
+isn't a success criterion.
+
+## Failure and null results (reported whatever happens)
+
+| | Outcome | How it will be reported |
+|---|---|---|
+| F1 | No model's lift confidence interval excludes 1 | "Unusual book states do not precede 30 s volatility bursts in this data" |
+| F2 | The effect only appears on 18 April | The effect depends on market conditions, not a general property |
+| F3 | Alerts cluster on recording-artefact markers: within 2 minutes of a 4-hour mark, the row after a stall, or the end of a warm-up | Treated as an artefact leaking into the model; investigated before anything else is concluded |
+| F4 | The deep model doesn't beat the simple ones | Stated plainly |
+
+## Known limitations, stated in advance
+
+- **Twelve days, one exchange, one market regime** (near the April 2021 market
+  peak). The second-exchange or second-period check is planned for later.
+- **Incomplete per-level flow columns**, described under "Data".
+- **No ground truth for anomalies.** Synthetic injections measure detection
+  ability. Natural bursts measure usefulness. Neither is a true label.
+
+## Change log
+
+| Date | Change | Reason |
+|---|---|---|
+| 2026-11-24 | First version | — |
