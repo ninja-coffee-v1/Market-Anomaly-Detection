@@ -12,3 +12,6 @@ __pycache__/
 kaggle.json
 access_token
 .env
+
+# Personal working notes
+NOTES.md
