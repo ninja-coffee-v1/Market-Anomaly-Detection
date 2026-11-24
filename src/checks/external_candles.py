@@ -10,9 +10,10 @@ of the recorder that produced the order-book dataset. Checks per coin:
            per-minute traded volume best correlates with Coinbase's. A
            timezone or clock error would show up as a large best shift.
   price    Median |our last mid of each minute - Coinbase close|, in bp.
-  volume   Our total buys + sells vs Coinbase volume x price, with rows that
-           repeat the previous row exactly (recorder stalls) removed, since
-           those rows repeat the same trades and double-count them.
+  volume   Our total buys + sells vs Coinbase volume x price, with the rows
+           that `lob_view` flags as `repeated` (recorder stall copies, which
+           double-count trades) removed. This tests the exact exclusion that
+           training and evaluation use.
 """
 
 import sys
@@ -28,19 +29,12 @@ MAX_CLOCK_SHIFT_S = 5      # best-matching shift must be within this
 MAX_PRICE_DIFF_BP = 5      # median |mid - close| must be below this
 MAX_VOLUME_DIFF = 0.02     # de-duplicated total volume within 2% of Coinbase
 
-LEVELS = range(15)
-SIDES = ("bids", "asks")
-
 
 def prepare(con: duckdb.DuckDBPyConnection) -> None:
     lob_view(con)
-    state = ", ".join(["midpoint"] + [f"{s}_{c}_{k}" for s in SIDES for c in ("distance", "notional") for k in LEVELS])
-    flows = ", ".join(["buys", "sells"] + [f"{s}_{c}_notional_{k}" for s in SIDES for c in ("limit", "cancel", "market") for k in LEVELS])
-    con.execute(f"""
+    con.execute("""
         CREATE TEMP TABLE ours AS
-        SELECT symbol, epoch(system_time) AS ts, midpoint, buys + sells AS usd,
-               coalesce(hash({state}, {flows}) = lag(hash({state}, {flows}))
-                        OVER (PARTITION BY symbol ORDER BY src_row), false) AS repeated
+        SELECT symbol, epoch(system_time) AS ts, midpoint, buys + sells AS usd, repeated
         FROM lob
     """)
     con.execute(f"""
