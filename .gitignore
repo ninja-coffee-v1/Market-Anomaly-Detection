@@ -15,3 +15,6 @@ access_token
 
 # Personal working notes
 NOTES.md
+
+# Generated figures and reports (rebuilt by scripts in src/analysis)
+reports/
