@@ -106,7 +106,14 @@ the conclusion.
     together.
 - **Baselines** that every model must beat:
   - random alerts at the same rate;
-  - a naive "largest z-score" heuristic.
+  - a naive "largest z-score" heuristic;
+  - **recent volatility:** alert on the highest values of trailing 30 s realised
+    volatility (`f_rv_30`), at the same alert budget. A detector has to add
+    something beyond "volatility follows volatility".
+- **Direction baseline:** the sign of best-level book imbalance
+  (`f_imbalance_l0`) as a prediction of the next 30 s direction, evaluated at
+  the same moments as the alerts. Any direction result from alerts is compared
+  with this rule, not with 50%.
 - **Speed:** p50 and p99 time to score one snapshot, measured in the replay
   loop on a single consumer PC.
 
@@ -125,14 +132,15 @@ Each step is reported, including steps that don't improve on the one before:
 |---|---|
 | S1 | At the alert budget, recall of at least **50% on medium-strength injected anomalies**, getting worse gradually (not suddenly) as strength decreases. |
 | S2 | Volatility lift of at least **2**, with a 95% confidence interval that excludes 1, on the test period. It must also hold with 18 April excluded. |
-| S3 | Both baselines are beaten, by a margin outside their confidence intervals. |
+| S3 | All three alert baselines are beaten (random, largest z-score, recent volatility), by a margin outside their confidence intervals. |
 | S4 | p99 scoring time under **100 ms** per snapshot. |
 | S5 | The deep model counts as worthwhile only if it beats the best simple model on S1 and S2 by a margin outside the confidence intervals. |
 
 **Direction is exploratory.** We expect no reliable direction signal: anomalies
 aren't obviously directional, and short-horizon direction is close to a coin
-toss. A hit rate significantly above 50% would be reported as a finding, but
-isn't a success criterion.
+toss. A hit rate significantly above the imbalance baseline would be reported
+as a finding, but isn't a success criterion. (Above 50% is not enough: in the
+training data, imbalance alone predicts direction 60% of the time.)
 
 ## Failure and null results (reported whatever happens)
 
@@ -157,3 +165,4 @@ isn't a success criterion.
 |---|---|---|
 | 2026-11-24 | First version | — |
 | 2026-11-24 | Stall copies inside a window are neutralised instead of the whole window being dropped. Made before any features or results existed. | Recorder stalls start every 129 rows (median), so the original rule kept only 49% of BTC rows with 30 s features and 30 s labels (29% with 60 s features). Stalls are also more frequent in busy minutes (66% of the busiest fifth contain one, against 40% of the quietest), so the original rule would have removed volatile periods preferentially and biased the main target. |
+| 2026-11-25 | Added a "recent volatility" alert baseline (S3 now requires beating all three) and an imbalance-only direction baseline. Made after exploring the training split only, before any detector was built or any validation/test data was evaluated. | Exploration of the training split showed volatility is strongly persistent (rank correlation 0.42 between past and next 30 s realised volatility), so a detector that only flags recent volatility could have met S2 and the original S3 without detecting anything unusual. Book imbalance alone predicts the next 30 s direction 60% of the time, so 50% was the wrong reference. |
