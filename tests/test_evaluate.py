@@ -3,6 +3,8 @@
 Each rule the harness fixes in advance has a test that a plausible wrong
 implementation would fail: the refractory period, the budget, the detection
 window's edges, lead times, the lift arithmetic, and detector causality.
+The rolling z-score/MAD detector has its own tests on a longer table, since
+its window doesn't fit in the 400-row synthetic book.
 """
 
 import numpy as np
@@ -10,7 +12,7 @@ import pandas as pd
 import pytest
 
 from src.evaluate import harness as H
-from src.evaluate.detectors import DETECTORS
+from src.evaluate.detectors import DETECTORS, ROBUST_Z_DROP, RollingRobustZ
 from src.features.build import compute_features
 from tests.test_features import TICK, synthetic_raw
 
@@ -87,7 +89,7 @@ def test_lead_time_uses_the_most_recent_alert_within_the_limit():
 def test_lift_arithmetic_and_bootstrap():
     # 2 hours; base rate 10/200 = 5%; alerts 4, of which 2 followed by a burst -> 50% -> lift 10
     hours = pd.DataFrame({"n": [100, 100], "b": [5, 5], "a": [2, 2], "ab": [1, 1]})
-    out = H.lift(hours, H.boot_index(len(hours)))
+    out = H.lift(hours)
     assert out["point"] == pytest.approx(10.0)
     assert out["ci95"] == pytest.approx([10.0, 10.0])   # identical hours: no spread
 
@@ -117,21 +119,100 @@ def test_artefact_check_flags_enriched_marker():
 
 # ---------------------------------------------------------------- detectors
 
+def fitted_on_synthetic(name):
+    feats = compute_features(synthetic_raw(), TICK)
+    det = DETECTORS[name]().fit(feats[feats["score_point"]])
+    if det.history > len(feats) // 2:
+        pytest.skip("history longer than the synthetic book: tested on a longer table below")
+    return feats, det
+
+
 @pytest.mark.parametrize("name", sorted(DETECTORS))
 def test_detector_is_causal(name):
     """Scoring a truncated table must not change the scores of the rows kept."""
-    feats = compute_features(synthetic_raw(), TICK)
-    det = DETECTORS[name]().fit(feats[feats["score_point"]])
+    feats, det = fitted_on_synthetic(name)
     full = det.score(feats)
+    assert np.isfinite(full).any()          # an all-NaN detector would pass trivially
     for cut in (120, 250, 330):
         np.testing.assert_array_equal(det.score(feats.iloc[:cut]), full[:cut])
 
 
 @pytest.mark.parametrize("name", sorted(DETECTORS))
 def test_detector_scores_every_clean_row(name):
-    feats = compute_features(synthetic_raw(), TICK)
-    det = DETECTORS[name]().fit(feats[feats["score_point"]])
+    feats, det = fitted_on_synthetic(name)
     score = det.score(feats)
     assert len(score) == len(feats)
     clean = feats["score_point"] & feats["f_rv_30"].notna()
     assert np.isfinite(score[clean.to_numpy()]).all()
+
+
+# ---------------------------------------------------------------- rolling z-score / MAD
+
+WINDOW = 120   # short window so a small table holds several blocks of history
+
+
+def long_feats() -> pd.DataFrame:
+    n = 1_000
+    rng = np.random.default_rng(1)
+    cols = ["f_a", "f_b", "f_ret_1s"] + list(ROBUST_Z_DROP)
+    df = pd.DataFrame(rng.normal(size=(n, len(cols))), columns=cols)
+    df["f_ret_1s"] = np.where(rng.random(n) < 0.8, 0.0, rng.normal(size=n))   # usually exactly 0: MAD = 0
+    df["src_row"] = np.arange(n) + 7          # blocks not aligned with the table start
+    df["score_point"] = rng.random(n) > 0.1
+    return df
+
+
+def fitted(df):
+    return RollingRobustZ(WINDOW).fit(df[df["score_point"]])
+
+
+def test_robust_z_is_causal_at_any_cut():
+    df = long_feats()
+    det = fitted(df)
+    full = det.score(df)
+    for start, stop in ((0, 500), (0, 613), (300, 1000), (377, 801)):
+        part = det.score(df.iloc[start:stop])
+        kept = np.isfinite(part)
+        assert kept.sum() > 0
+        np.testing.assert_array_equal(part[kept], full[start:stop][kept])
+
+
+def test_robust_z_scores_once_history_is_full():
+    df = long_feats()
+    score = fitted(df).score(df)
+    first_full_block = (df["src_row"] // 60 * 60 >= df["src_row"].iloc[0] + WINDOW).to_numpy()
+    assert np.isfinite(score[first_full_block]).all()
+    assert np.isnan(score[~first_full_block]).all()
+
+
+def test_robust_z_uses_only_clean_rows_before_its_block():
+    df = long_feats()
+    det = fitted(df)
+    pos = 650
+    block = df["src_row"].to_numpy() // 60
+    start = int(np.flatnonzero(block == block[pos])[0])      # first row of pos's block
+
+    def shifted(rows):
+        d = df.copy()
+        d.loc[rows, "f_a"] += 100.0           # shift many rows: enough to move a median
+        return det.score(d)[pos]
+
+    hist = np.arange(start - WINDOW, start)
+    excluded = ~df["score_point"].to_numpy()
+    base = det.score(df)[pos]
+    assert shifted(hist[~excluded[hist]][-30:]) != base     # clean history rows: used
+    assert shifted(hist[excluded[hist]]) == base            # excluded history rows: ignored
+    assert shifted(range(start, pos)) == base               # same block: stats frozen for the minute
+
+
+def test_robust_z_ignores_dropped_features_and_handles_zero_mad():
+    df = long_feats()
+    det = fitted(df)
+    assert not set(ROBUST_Z_DROP) & set(det.cols)
+    base = det.score(df)
+    d = df.copy()
+    d["f_trade_usd"] = 1e9                     # dropped: no effect
+    np.testing.assert_array_equal(det.score(d), base)
+    d.loc[900, "f_ret_1s"] = 50.0             # MAD 0 -> mean-AD fallback gives a finite, large z
+    z = det.score(d)[900]
+    assert np.isfinite(z) and z > 10

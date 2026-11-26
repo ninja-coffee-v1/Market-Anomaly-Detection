@@ -49,6 +49,8 @@ GAP_SECONDS = 1.5   # a step longer than this between rows counts as a recording
 WARMUP_ROWS = 60
 # Zero-flow repeats in runs at least this long are stalls
 STALL_MIN_ROWS = 5
+# The recorder restarts just before each 00/04/08/12/16/20:00 UTC mark
+SECS_PER_4H = 14_400
 
 _LEVELS = range(15)
 _SIDES = ("bids", "asks")
@@ -95,7 +97,7 @@ def lob_view(con: duckdb.DuckDBPyConnection, name: str = "lob") -> None:
         )
         SELECT *,
                warmup OR repeated AS exclude,
-               CAST(floor(epoch(system_time)) AS BIGINT) % 14400 AS secs_since_4h
+               CAST(floor(epoch(system_time)) AS BIGINT) % {SECS_PER_4H} AS secs_since_4h
         FROM flagged
         """
     )

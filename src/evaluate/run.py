@@ -66,6 +66,16 @@ def seconds(ts: pd.Series) -> np.ndarray:
     return (ts.dt.tz_convert("UTC") - pd.Timestamp(0, tz="UTC")).dt.total_seconds().to_numpy()
 
 
+def score_from(det, feats: pd.DataFrame, first: int) -> np.ndarray:
+    """Scores for rows >= first (NaN before). Detectors are causal (tested), so
+    scoring from `history` rows earlier gives the same values as scoring the
+    whole recording, much faster for rolling models."""
+    lo = max(0, first - det.history)
+    out = np.full(len(feats), np.nan)
+    out[lo:] = det.score(feats.iloc[lo:])
+    return out
+
+
 def guard_test(args) -> None:
     if not args.final:
         raise SystemExit("The test split is used once, for the final results. Re-run with --final.")
@@ -81,7 +91,7 @@ def guard_test(args) -> None:
 
 # ---------------------------------------------------------------- natural events
 
-def natural(feats, t, eval_mask, alerts, periods, idx_by_period):
+def natural(feats, t, eval_mask, alerts, periods):
     labelled = feats["score_point"].to_numpy() & feats["y_rv_fwd_30"].notna().to_numpy()
     burst = feats["y_burst_30"].to_numpy()
     onset = feats["burst_onset_30"].to_numpy()
@@ -94,7 +104,7 @@ def natural(feats, t, eval_mask, alerts, periods, idx_by_period):
         hours[name] = H.hour_table(t[m], labelled[m], burst[m], is_alert[m])
         a_in = alerts[m[alerts]]
         out[name] = {
-            "lift": H.lift(hours[name], idx_by_period[name]),
+            "lift": H.lift(hours[name]),
             "lead_time": H.lead_summary(H.lead_times(t[a_in], t[onset & m])),
         }
     # direction: exploratory, at alert moments vs all labelled moments of the split
@@ -110,8 +120,14 @@ def natural(feats, t, eval_mask, alerts, periods, idx_by_period):
 
 # ---------------------------------------------------------------- synthetic
 
-def synthetic(raw, feats_src_row, t, eval_mask, tick, dets, thresholds, log, group_col):
-    """Recall per (group, type) and precision per detector, over all replicates in `log`."""
+def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, log, group_col):
+    """Recall per (group, type) and precision per detector, over all replicates in `log`.
+
+    Injection changes book and flow columns only, never the artefact flags, so
+    the scorable rows are the same as in the uninjected data."""
+    src_row = feats["src_row"].to_numpy()
+    valid = feats["score_point"].to_numpy() & eval_mask
+    first = int(np.argmax(eval_mask))
     rows = {name: [] for name in dets}
     alert_tot = {name: [0, 0] for name in dets}   # [alerts, detections]
     keys = ["replicate"] + (["factor"] if "factor" in log.columns else [])
@@ -119,10 +135,8 @@ def synthetic(raw, feats_src_row, t, eval_mask, tick, dets, thresholds, log, gro
         t0 = time.perf_counter()
         fi = compute_features(apply_injections(raw, lg), tick)
         for name, det in dets.items():
-            score = det.score(fi)
-            valid = fi["score_point"].to_numpy() & eval_mask
-            alerts = H.alert_rows(score, valid, t, thresholds[name])
-            detected, true_alert = H.match_injections(feats_src_row[alerts], lg)
+            alerts = H.alert_rows(score_from(det, fi, first), valid, t, thresholds[name])
+            detected, true_alert = H.match_injections(src_row[alerts], lg)
             rows[name].append(lg.assign(detected=detected))
             alert_tot[name][0] += len(alerts)
             alert_tot[name][1] += int(true_alert.sum())
@@ -148,11 +162,11 @@ def synthetic(raw, feats_src_row, t, eval_mask, tick, dets, thresholds, log, gro
 
 # ---------------------------------------------------------------- speed
 
-def timing(raw, feats, tick, det, n=TIMING_N, seed=0) -> dict:
+def timing(raw, feats, tick, det) -> dict:
     span = FEATURE_LOOKBACK + det.history
     ok = np.flatnonzero((feats["split"] == "validation").to_numpy() & feats["score_point"].to_numpy()
                         & (feats["rows_since_restart"].to_numpy() >= WARMUP_ROWS + span))
-    pick = np.random.default_rng(seed).choice(ok, size=min(n, len(ok)), replace=False)
+    pick = np.random.default_rng(0).choice(ok, size=min(TIMING_N, len(ok)), replace=False)
     ms = []
     for i in pick:
         t0 = time.perf_counter()
@@ -188,20 +202,18 @@ def main() -> None:
     tick = TICK[args.symbol]
 
     dets = {name: DETECTORS[name]().fit(feats[(split == "train") & sp]) for name in args.detectors}
-    scores = {name: det.score(feats) for name, det in dets.items()}
+    is_val = split == "validation"
+    scores = {name: score_from(det, feats, int(np.argmax(is_val))) for name, det in dets.items()}  # val precedes test
 
     # thresholds: uninjected validation, 10 alerts per day, frozen
-    val = (split == "validation") & sp
-    target = H.budget(int((split == "validation").sum()))
-    thresholds = {name: H.fit_threshold(s, val, t, target) for name, s in scores.items()}
+    target = H.budget(int(is_val.sum()))
+    thresholds = {name: H.fit_threshold(s, is_val & sp, t, target) for name, s in scores.items()}
 
     eval_mask = split == args.split
     periods = {"all": np.ones(len(feats), dtype=bool)}
     if args.split == "test":
         periods["excl_18_april"] = (feats["system_time"].dt.tz_convert("UTC").dt.strftime("%Y-%m-%d")
                                     != CRASH_DAY).to_numpy()
-    n_hours = {p: len(np.unique((t[eval_mask & m] // 3600).astype(np.int64))) for p, m in periods.items()}
-    idx = {p: H.boot_index(n) for p, n in n_hours.items()}
     markers = H.artefact_markers(feats)
     days = eval_mask.sum() / 86_400
 
@@ -212,7 +224,7 @@ def main() -> None:
     hours = {}
     for name, s in scores.items():
         alerts = H.alert_rows(s, eval_mask & sp, t, thresholds[name])
-        nat, hours[name] = natural(feats, t, eval_mask, alerts, periods, idx)
+        nat, hours[name] = natural(feats, t, eval_mask, alerts, periods)
         report["detectors"][name] = {
             "threshold": thresholds[name], "alerts": len(alerts), "alerts_per_day": len(alerts) / days,
             "natural": nat,
@@ -227,7 +239,7 @@ def main() -> None:
                 continue
             diffs[base] = {}
             for p in periods:
-                d = H.lift_samples(hours[name][p], idx[p]) - H.lift_samples(hours[base][p], idx[p])
+                d = H.lift_samples(hours[name][p]) - H.lift_samples(hours[base][p])   # same hours: paired
                 point = (report["detectors"][name]["natural"][p]["lift"]["point"]
                          - report["detectors"][base]["natural"][p]["lift"]["point"])
                 diffs[base][p] = H.summarise(point, d)
@@ -237,21 +249,15 @@ def main() -> None:
         lob_view(con)
         raw = load_raw(con, args.symbol)
         assert (raw["src_row"].to_numpy() == feats["src_row"].to_numpy()).all()
-    if not args.no_synthetic:
-        inj = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_injections.parquet').as_posix()}'").df()
-        print(f"synthetic injections on {args.split}:")
-        syn = synthetic(raw, feats["src_row"].to_numpy(), t, eval_mask, tick, dets, thresholds,
-                        inj[inj["split"] == args.split], "strength")
+    runs = [] if args.no_synthetic else [("synthetic", "injections", "strength")]
+    if args.factors and not args.no_synthetic:
+        runs.append(("synthetic_factors", "injections_factors", "factor"))   # validation only (checked above)
+    for key, file, group in runs:
+        log = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_{file}.parquet').as_posix()}'").df()
+        print(f"{key} on {args.split}:")
+        res = synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, log[log["split"] == args.split], group)
         for name in dets:
-            report["detectors"][name]["synthetic"] = syn[name]
-        if args.factors:
-            fac = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_injections_factors.parquet').as_posix()}'"
-                              ).df()
-            print("strength sweep (validation):")
-            sw = synthetic(raw, feats["src_row"].to_numpy(), t, eval_mask, tick, dets, thresholds,
-                           fac[fac["split"] == "validation"], "factor")
-            for name in dets:
-                report["detectors"][name]["synthetic_factors"] = sw[name]
+            report["detectors"][name][key] = res[name]
     if not args.no_timing:
         for name, det in dets.items():
             report["detectors"][name]["speed"] = timing(raw, feats, tick, det)

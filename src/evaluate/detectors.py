@@ -18,6 +18,9 @@ harness (src.evaluate.harness) sets one threshold per detector on validation,
 so every model is compared at the same alert rate.
 """
 
+import warnings
+from functools import partial
+
 import numpy as np
 import pandas as pd
 
@@ -37,6 +40,13 @@ def feature_columns(feats: pd.DataFrame) -> list[str]:
     return [c for c in feats.columns if c.startswith("f_")]
 
 
+def max_abs_per_row(z: np.ndarray) -> np.ndarray:
+    """Largest |z| in each row, ignoring NaN; NaN where the whole row is NaN."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # "All-NaN slice"
+        return np.nanmax(np.abs(z), axis=1)
+
+
 # ---------------------------------------------------------------- baselines
 
 class RandomScore(Detector):
@@ -47,11 +57,8 @@ class RandomScore(Detector):
     """
     name = "random"
 
-    def __init__(self, seed: int = 0):
-        self.seed = seed
-
     def score(self, feats: pd.DataFrame) -> np.ndarray:
-        x = feats["src_row"].to_numpy().astype(np.uint64) + np.uint64(self.seed) * np.uint64(0x9E3779B97F4A7C15)
+        x = feats["src_row"].to_numpy().astype(np.uint64)
         # splitmix64 finaliser: a well-mixed 64-bit hash
         x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
         x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
@@ -77,11 +84,7 @@ class MaxAbsZ(Detector):
         return self
 
     def score(self, feats: pd.DataFrame) -> np.ndarray:
-        z = np.abs((feats[self.cols].to_numpy() - self.mean) / self.std)
-        out = np.full(len(z), np.nan)
-        has = ~np.isnan(z).all(axis=1)
-        out[has] = np.nanmax(z[has], axis=1)
-        return out
+        return max_abs_per_row((feats[self.cols].to_numpy() - self.mean) / self.std)
 
 
 class RecentVolatility(Detector):
@@ -95,5 +98,82 @@ class RecentVolatility(Detector):
         return feats["f_rv_30"].to_numpy(dtype=float)
 
 
+# Features left out of the rolling z-score:
+#   f_best_level_empty  0/1 flag: MAD is 0, so any 1 is "infinitely" unusual
+#   f_trade_usd, f_cancel_usd, f_limit_usd  per-second flows: the catch-up row
+#       after a stall carries ~10 s of flow at once (F3 flag on max_abs_z).
+#       Their 10 s / 60 s windowed versions stay in.
+ROBUST_Z_DROP = ("f_best_level_empty", "f_trade_usd", "f_cancel_usd", "f_limit_usd")
+MAD_TO_SD = 1.4826       # MAD x this = standard deviation, for normal data
+MEANAD_TO_SD = 1.2533    # mean absolute deviation x this = standard deviation
+
+
+def robust_scale(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-column median and robust scale (NaN ignored).
+
+    Scale = 1.4826 x MAD; where the MAD is 0 (a feature that is usually exactly
+    its median, e.g. the 1 s return or a 1-tick spread), 1.2533 x the mean
+    absolute deviation instead.
+    """
+    with warnings.catch_warnings():      # all-NaN columns -> NaN, silently
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(x, axis=0)
+        dev = np.abs(x - med)
+        mad = np.nanmedian(dev, axis=0)
+        meanad = np.nanmean(dev, axis=0)
+    return med, np.where(mad > 0, MAD_TO_SD * mad, MEANAD_TO_SD * meanad)
+
+
+class RollingRobustZ(Detector):
+    """Rolling z-score / MAD per feature; score = the largest |z|.
+
+    Every REFRESH rows (one minute), each feature's median and robust scale are
+    recomputed from the previous `window` rows, using clean rows only
+    (excluded rows are left out), and used for the next minute. That's exact
+    MAD, cheap, and what a live system would do. Blocks are aligned on
+    src_row, so the score of a row does not depend on where the table starts
+    (as long as the table reaches `window` rows before the row's block).
+
+    A feature is scored only if at least a quarter of its window is clean.
+    The scale is floored at FLOOR x the feature's training scale, so a dead
+    quiet hour can't make tiny moves look extreme.
+    """
+    REFRESH = 60
+    FLOOR = 0.1
+    MIN_VALID = 0.25
+
+    def __init__(self, window: int = 3600):
+        self.window = window
+        self.history = window + self.REFRESH
+        self.name = f"robust_z_{window // 60}m"
+
+    def fit(self, train: pd.DataFrame) -> "RollingRobustZ":
+        self.cols = [c for c in feature_columns(train) if c not in ROBUST_Z_DROP]
+        _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
+        self.floor = self.FLOOR * scale
+        return self
+
+    def score(self, feats: pd.DataFrame) -> np.ndarray:
+        x = feats[self.cols].to_numpy(dtype=float)
+        clean = np.where(feats["score_point"].to_numpy()[:, None], x, np.nan)
+        src = feats["src_row"].to_numpy()
+        block = src // self.REFRESH
+        starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
+        ends = np.r_[starts[1:], len(src)]
+        out = np.full(len(src), np.nan)
+        for s, e in zip(starts, ends):
+            b0 = block[s] * self.REFRESH
+            if src[0] > b0 - self.window:          # table doesn't reach back a full window
+                continue
+            h0, h1 = np.searchsorted(src, [b0 - self.window, b0])
+            hist = clean[h0:h1]
+            med, scale = robust_scale(hist)
+            enough = (~np.isnan(hist)).sum(axis=0) >= self.MIN_VALID * self.window
+            scale = np.where(enough, np.fmax(scale, self.floor), np.nan)
+            out[s:e] = max_abs_per_row((x[s:e] - med) / scale)
+        return out
+
+
 BASELINES = {d.name: d for d in (RandomScore, MaxAbsZ, RecentVolatility)}
-DETECTORS = dict(BASELINES)   # models from the ladder are registered here as they are built
+LADDER = {RollingRobustZ(w).name: partial(RollingRobustZ, w) for w in (600, 3600, 14_400)}
+DETECTORS = {**BASELINES, **LADDER}

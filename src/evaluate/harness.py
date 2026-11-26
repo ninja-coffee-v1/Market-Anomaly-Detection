@@ -1,58 +1,43 @@
-"""Fixed evaluation code: every detector is judged by these functions (docs/DESIGN.md).
-
-Decisions taken here (user, 2026-11-26; see NOTES.md Step 16):
-  * Alerts: an alert fires at the first second whose score reaches the
-    threshold; no new alert may fire for the next REFRACTORY_S seconds (= the
-    30 s horizon), so each alert's (t, t+30] window is its own event and the
-    10-per-day budget means 10 separate events.
-  * Budget: ALERTS_PER_DAY x (rows in the split / 86,400), threshold set on the
-    uninjected validation split, then frozen for test and for injected data.
-  * Lift: P(burst in (t, t+30] | alert at t) / P(burst | any score point), in
-    the same period, over seconds with a valid 30 s label. 95% interval from a
-    block bootstrap over 1-hour blocks (whole clock hours are resampled).
-  * Lead time: for each burst onset, the most recent alert at most
-    MAX_LEAD_S seconds before it (or at the same second).
-  * Direction (exploratory): alerts carry no direction of their own. The
-    question is whether simple direction rules work better at alert moments
-    than at all moments.
-  * Synthetic detection: an alert in the injection window or the 10 s after it.
+"""Fixed evaluation code: every detector, baseline included, is judged by these
+functions. The rules they implement are pre-registered in docs/DESIGN.md
+("Evaluation rules"), so they are module constants, not parameters.
 """
 
 import numpy as np
 import pandas as pd
 from scipy import stats
 
+from src.ingest.load import SECS_PER_4H, WARMUP_ROWS
+
 REFRACTORY_S = 30
 ALERTS_PER_DAY = 10
 MAX_LEAD_S = 300
 DETECT_AFTER_S = 10
 N_BOOT = 2000
-SECS_PER_4H = 14_400
+BOOT_SEED = 0
 F3_NEAR_4H_S = 120          # "within 2 minutes of a 4-hour mark"
-F3_AFTER_WARMUP_ROWS = 60   # "end of a warm-up": the first 60 rows after it
+F3_AFTER_WARMUP_ROWS = 60   # "end of a warm-up": the first 60 rows after it ends
 
 
 # ---------------------------------------------------------------- alerts and the budget
 
-def alert_rows(score: np.ndarray, valid: np.ndarray, t: np.ndarray, threshold: float,
-               refractory: float = REFRACTORY_S) -> np.ndarray:
+def alert_rows(score: np.ndarray, valid: np.ndarray, t: np.ndarray, threshold: float) -> np.ndarray:
     """Row positions of alerts: score >= threshold at a valid row, then a refractory period."""
     cand = np.flatnonzero(valid & (score >= threshold))   # NaN scores compare False
     keep, last = [], -np.inf
     for i in cand:
-        if t[i] - last >= refractory:
+        if t[i] - last >= REFRACTORY_S:
             keep.append(i)
             last = t[i]
     return np.asarray(keep, dtype=np.int64)
 
 
-def budget(n_rows: int, per_day: float = ALERTS_PER_DAY) -> int:
+def budget(n_rows: int) -> int:
     """Alert count allowed for a split of n_rows one-second rows."""
-    return int(round(per_day * n_rows / 86_400))
+    return int(round(ALERTS_PER_DAY * n_rows / 86_400))
 
 
-def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: int,
-                  refractory: float = REFRACTORY_S) -> float:
+def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: int) -> float:
     """Threshold whose alert count is closest to `target` (ties: fewer alerts).
 
     Binary search for the highest threshold giving at least `target` alerts. The
@@ -67,7 +52,7 @@ def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: i
     lo, hi = 0, len(s) - 1          # find the smallest k with n_alerts(s[k]) >= target
     while lo < hi:
         mid = (lo + hi) // 2
-        if len(alert_rows(score, valid, t, s[mid], refractory)) >= target:
+        if len(alert_rows(score, valid, t, s[mid])) >= target:
             hi = mid
         else:
             lo = mid + 1
@@ -76,9 +61,19 @@ def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: i
     if len(above) == 0:
         return float(at)
     higher = above.min()
-    n_at = len(alert_rows(score, valid, t, at, refractory))
-    n_higher = len(alert_rows(score, valid, t, higher, refractory))
+    n_at = len(alert_rows(score, valid, t, at))
+    n_higher = len(alert_rows(score, valid, t, higher))
     return float(higher if target - n_higher <= n_at - target else at)
+
+
+def wilson(k: int, n: int) -> list[float]:
+    """95% Wilson interval for a proportion k/n (hit rates, recall)."""
+    if n == 0:
+        return [np.nan, np.nan]
+    z, p = 1.96, k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return [float(centre - half), float(centre + half)]
 
 
 # ---------------------------------------------------------------- natural events: lift
@@ -102,14 +97,15 @@ def lift_from_sums(n, b, a, ab):
         return (ab / a) / (b / n)
 
 
-def boot_index(n_blocks: int, n_boot: int = N_BOOT, seed: int = 0) -> np.ndarray:
-    """Resampled block indices, shape (n_boot, n_blocks). Share them across detectors
-    so differences between detectors are paired."""
-    return np.random.default_rng(seed).integers(0, n_blocks, size=(n_boot, n_blocks))
+def boot_index(n_blocks: int) -> np.ndarray:
+    """Resampled block indices, shape (n_boot, n_blocks). Fixed seed: detectors
+    evaluated on the same hours get the same resamples, so their differences
+    are paired."""
+    return np.random.default_rng(BOOT_SEED).integers(0, n_blocks, size=(N_BOOT, n_blocks))
 
 
-def lift_samples(hours: pd.DataFrame, idx: np.ndarray) -> np.ndarray:
-    h = hours.to_numpy(dtype=float)[idx]          # (n_boot, n_blocks, 4)
+def lift_samples(hours: pd.DataFrame) -> np.ndarray:
+    h = hours.to_numpy(dtype=float)[boot_index(len(hours))]   # (n_boot, n_blocks, 4)
     n, b, a, ab = np.moveaxis(h.sum(axis=1), 1, 0)
     return lift_from_sums(n, b, a, ab)
 
@@ -120,9 +116,9 @@ def summarise(point: float, samples: np.ndarray) -> dict:
     return {"point": float(point), "ci95": [float(lo), float(hi)], "undefined_share": float(1 - ok.mean())}
 
 
-def lift(hours: pd.DataFrame, idx: np.ndarray) -> dict:
+def lift(hours: pd.DataFrame) -> dict:
     n, b, a, ab = hours.sum().to_numpy(dtype=float)
-    out = summarise(lift_from_sums(n, b, a, ab), lift_samples(hours, idx))
+    out = summarise(lift_from_sums(n, b, a, ab), lift_samples(hours))
     out.update({"alerts_labelled": int(a), "alerts_followed_by_burst": int(ab),
                 "precision": float(ab / a) if a else np.nan, "base_rate": float(b / n)})
     return out
@@ -130,14 +126,14 @@ def lift(hours: pd.DataFrame, idx: np.ndarray) -> dict:
 
 # ---------------------------------------------------------------- natural events: lead time
 
-def lead_times(alert_t: np.ndarray, onset_t: np.ndarray, max_lead: float = MAX_LEAD_S) -> np.ndarray:
-    """Per onset: seconds since the most recent alert at or before it; NaN if none within max_lead."""
+def lead_times(alert_t: np.ndarray, onset_t: np.ndarray) -> np.ndarray:
+    """Per onset: seconds since the most recent alert at or before it; NaN if none within MAX_LEAD_S."""
     alert_t = np.sort(alert_t)
     j = np.searchsorted(alert_t, onset_t, side="right") - 1
     lead = np.full(len(onset_t), np.nan)
     has = j >= 0
     lead[has] = onset_t[has] - alert_t[j[has]]
-    lead[lead > max_lead] = np.nan
+    lead[lead > MAX_LEAD_S] = np.nan
     return lead
 
 
@@ -151,15 +147,6 @@ def lead_summary(lead: np.ndarray) -> dict:
 
 
 # ---------------------------------------------------------------- direction (exploratory)
-
-def wilson(k: int, n: int, z: float = 1.96) -> list[float]:
-    if n == 0:
-        return [np.nan, np.nan]
-    p = k / n
-    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
-    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
-    return [float(centre - half), float(centre + half)]
-
 
 def direction_hits(signal: np.ndarray, fwd_ret: np.ndarray, rows: np.ndarray) -> dict:
     """Hit rate of sign(signal) for sign(forward return) at `rows`; ties of either excluded."""
@@ -179,7 +166,7 @@ def artefact_markers(feats: pd.DataFrame) -> dict[str, np.ndarray]:
     return {
         "near_4h_mark": (s4 < F3_NEAR_4H_S) | (s4 >= SECS_PER_4H - F3_NEAR_4H_S),
         "row_after_stall": prev_rep & ~rep,
-        "end_of_warmup": (rsr >= 60) & (rsr < 60 + F3_AFTER_WARMUP_ROWS),
+        "end_of_warmup": (rsr >= WARMUP_ROWS) & (rsr < WARMUP_ROWS + F3_AFTER_WARMUP_ROWS),
     }
 
 
@@ -203,17 +190,18 @@ def artefact_check(markers: dict[str, np.ndarray], alerts: np.ndarray, base: np.
 
 # ---------------------------------------------------------------- synthetic injections
 
-def match_injections(alert_src_rows: np.ndarray, log: pd.DataFrame,
-                     after: int = DETECT_AFTER_S) -> tuple[np.ndarray, np.ndarray]:
+def match_injections(alert_src_rows: np.ndarray, log: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     """Which injections were detected, and which alerts were detections.
 
-    Detection window of an injection: rows [start, start + n_rows - 1 + after]
+    Detection window of an injection: rows [start, start + n_rows - 1 + DETECT_AFTER_S]
     (sites sit in gap-free stretches, so rows are seconds there).
+    `alert_src_rows` must be ascending (as alert_rows returns them).
     Returns (detected per injection row of `log`, true_alert per alert).
     """
+    a = np.asarray(alert_src_rows)
+    assert (np.diff(a) > 0).all(), "alerts must be in ascending order"
     start = log["start_src_row"].to_numpy()
-    end = start + log["n_rows"].to_numpy() - 1 + after
-    a = np.sort(alert_src_rows)
+    end = start + log["n_rows"].to_numpy() - 1 + DETECT_AFTER_S
     first = np.searchsorted(a, start, side="left")
     last = np.searchsorted(a, end, side="right")
     detected = last > first
