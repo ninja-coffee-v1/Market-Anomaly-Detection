@@ -94,6 +94,34 @@ the conclusion.
   - collapse of the best level's liquidity;
   - price discontinuities.
 
+  Anomalies are injected into the **raw** order-book rows, and the features are
+  recomputed by the normal feature code (`src/labels/inject.py`).
+
+  - **Strengths** are set by how rare the anomaly is in the training data, each
+    type compared with the natural quantity it most resembles:
+
+    | Strength | Rarity |
+    |---|---|
+    | subtle | the natural 99th percentile |
+    | **medium** | **the natural 99.9th percentile** (the level used in S1) |
+    | strong | the natural 99.99th percentile (about as rare as the 10-per-day alert budget) |
+    | extreme | twice the strong magnitude (for depth: the levels are emptied) |
+
+    For depth types, the natural quantity is how thin the book is relative to
+    its median over the previous 10 minutes. Raw depth changes can't be used,
+    because BTC's book naturally loses 97%+ of its top-5 depth in 1% of 10 s
+    windows.
+  - **Where:** sites are drawn only from artefact-free stretches. They are
+    **not** chosen by volatility, so anomalies land in calm and busy periods
+    alike.
+  - **How many:** 8 per day, at least 15 minutes apart, with types and
+    strengths balanced. This is repeated over **10 independent replicates**
+    (different sites each time, fixed seeds) so there are enough events to
+    estimate recall per strength.
+  - **When an anomaly counts as detected:** an alert within its window, or
+    within 10 s after it.
+  - **What counts as a false alarm:** any other alert.
+
   Reported: precision, recall and F1 at the alert budget, broken down by
   strength; and the false-alarm rate per day on uninjected data.
 - **Natural events.**
@@ -166,3 +194,4 @@ training data, imbalance alone predicts direction 60% of the time.)
 | 2026-11-24 | First version | — |
 | 2026-11-24 | Stall copies inside a window are neutralised instead of the whole window being dropped. Made before any features or results existed. | Recorder stalls start every 129 rows (median), so the original rule kept only 49% of BTC rows with 30 s features and 30 s labels (29% with 60 s features). Stalls are also more frequent in busy minutes (66% of the busiest fifth contain one, against 40% of the quietest), so the original rule would have removed volatile periods preferentially and biased the main target. |
 | 2026-11-25 | Added a "recent volatility" alert baseline (S3 now requires beating all three) and an imbalance-only direction baseline. Made after exploring the training split only, before any detector was built or any validation/test data was evaluated. | Exploration of the training split showed volatility is strongly persistent (rank correlation 0.42 between past and next 30 s realised volatility), so a detector that only flags recent volatility could have met S2 and the original S3 without detecting anything unusual. Book imbalance alone predicts the next 30 s direction 60% of the time, so 50% was the wrong reference. |
+| 2026-11-25 | Defined the synthetic-injection protocol: strength levels (medium = natural 99.9th percentile), site selection, rate, 10 replicates, and the rule for counting a detection. This fills in detail the first version left open; it doesn't change any criterion. Made before any detector was built. | S1 refers to "medium-strength" anomalies, so what "medium" means had to be fixed before any detector was evaluated. |
