@@ -1,0 +1,128 @@
+"""Tests for synthetic anomaly injection (src/labels/inject.py).
+
+Uses the synthetic order book from test_features (no downloaded data needed):
+a recording gap at GAP_ROW, restart warm-ups, and a stall at rows 150-159.
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.features.build import compute_features
+from src.labels.inject import (DURATION, POST_WINDOW, apply_injections, candidate_sites, draw_sites,
+                               removal_fraction)
+from src.ingest.load import WARMUP_ROWS
+from tests.test_features import GAP_ROW, STALL, TICK, synthetic_raw
+
+T0 = 110   # clean site: past the warm-up + 60 s, before the stall, same segment
+
+
+def one(typ, side="asks", magnitude=0.5, sign=1, start=T0):
+    return pd.DataFrame([{"type": typ, "side": side, "magnitude": magnitude, "sign": sign,
+                          "start_src_row": start, "n_rows": DURATION[typ]}])
+
+
+@pytest.mark.parametrize("typ", ["depth_withdrawal", "trade_burst", "liquidity_collapse"])
+def test_injection_only_touches_its_window(typ):
+    raw = synthetic_raw()
+    out = apply_injections(raw, one(typ, side="both" if typ == "liquidity_collapse" else "asks"))
+    changed = (out != raw).any(axis=1).to_numpy().nonzero()[0]
+    assert changed.min() >= T0
+    assert changed.max() <= T0 + DURATION[typ]   # the window, plus the row where depth returns
+
+
+def test_injection_never_changes_features_before_it():
+    raw = synthetic_raw()
+    log = pd.concat([one("depth_withdrawal"), one("trade_burst", start=T0 + 20), one("price_jump", start=T0 + 30)])
+    before = compute_features(raw, TICK).iloc[:T0]
+    after = compute_features(apply_injections(raw, log), TICK).iloc[:T0]
+    cols = [c for c in before.columns if c.startswith("f_")]
+    pd.testing.assert_frame_equal(before[cols], after[cols])
+
+
+def test_depth_withdrawal_removes_the_fraction_and_logs_flows():
+    raw = synthetic_raw()
+    out = apply_injections(raw, one("depth_withdrawal", side="bids", magnitude=0.8))
+    win = slice(T0, T0 + DURATION["depth_withdrawal"])
+    for k in range(5):
+        np.testing.assert_allclose(out[f"bids_notional_{k}"].iloc[win], 0.2 * raw[f"bids_notional_{k}"].iloc[win])
+    assert (out[[f"asks_notional_{k}" for k in range(15)]] == raw[[f"asks_notional_{k}" for k in range(15)]]).all().all()
+    removed = 0.8 * sum(raw[f"bids_notional_{k}"].iat[T0] for k in range(5))
+    assert out["cancel_usd"].iat[T0] == pytest.approx(raw["cancel_usd"].iat[T0] + removed)
+
+
+def test_trade_burst_hits_the_named_side():
+    raw = synthetic_raw()
+    out = apply_injections(raw, one("trade_burst", side="asks", magnitude=1e5))   # hitting asks = buys
+    win = slice(T0, T0 + DURATION["trade_burst"])
+    np.testing.assert_allclose(out["buys"].iloc[win], raw["buys"].iloc[win] + 1e5)
+    assert (out["sells"] == raw["sells"]).all()
+
+
+def test_price_jump_persists_to_the_gap_and_stops_there():
+    raw = synthetic_raw()
+    out = apply_injections(raw, one("price_jump", magnitude=0.001, sign=-1))
+    np.testing.assert_allclose(out["midpoint"].iloc[T0:GAP_ROW], raw["midpoint"].iloc[T0:GAP_ROW] * np.exp(-0.001))
+    assert (out["midpoint"].iloc[GAP_ROW:] == raw["midpoint"].iloc[GAP_ROW:]).all()
+    feats = compute_features(out, TICK)
+    assert feats["f_ret_1s"].iat[T0] == pytest.approx(-0.001 + compute_features(raw, TICK)["f_ret_1s"].iat[T0])
+
+
+def test_removal_fraction_reaches_the_target_ratio():
+    raw = synthetic_raw()
+    frac = removal_fraction(raw, T0, "depth_withdrawal", "bids", target_ratio=0.1)
+    cols = [f"bids_notional_{k}" for k in range(5)]
+    depth = raw[cols].sum(axis=1).to_numpy()
+    assert depth[T0] * (1 - frac) == pytest.approx(0.1 * np.median(depth[:T0]))
+
+
+def test_sites_are_clean_and_spaced():
+    raw = synthetic_raw()
+    mask = np.ones(len(raw), dtype=bool)
+    longest = max(DURATION.values())
+    sites = candidate_sites(raw, mask, longest)
+    assert len(sites) > 0
+    rsr, excl = raw["rows_since_restart"].to_numpy(), raw["exclude"].to_numpy()
+    for p in sites:
+        assert rsr[p] >= WARMUP_ROWS + 61                               # trailing features exist
+        assert not excl[p: p + longest + 1].any()                       # no warm-up or stall copy
+        assert rsr[p + longest + POST_WINDOW] == rsr[p] + longest + POST_WINDOW   # no gap after
+    assert not any(STALL.start - longest <= p < STALL.stop for p in sites)   # stall is avoided
+
+
+def test_drawn_sites_respect_spacing():
+    raw = synthetic_raw()
+    sites = candidate_sites(raw, np.ones(len(raw), dtype=bool), max(DURATION.values()))
+    # Scale row ids by 100 so the 900 s minimum spacing equals 9 rows of this small book.
+    chosen = draw_sites(np.random.default_rng(0), sites, 5, raw["src_row"].to_numpy() * 100)
+    assert len(chosen) >= 2
+    assert all(b - a >= 9 for a, b in zip(chosen, chosen[1:]))
+
+
+def test_factor_one_equals_medium_and_scaling_rules():
+    from src.labels.inject import factor_target
+    strengths = {"depth_withdrawal": {"medium": 0.01}, "liquidity_collapse": {"medium": 0.005},
+                 "trade_burst": {"medium": 5e5}, "price_jump": {"medium": 6e-4}}
+    for typ in strengths:
+        assert factor_target(strengths, typ, 1) == pytest.approx(strengths[typ]["medium"])
+    assert factor_target(strengths, "trade_burst", 2) == pytest.approx(1e6)         # sizes: linear
+    assert factor_target(strengths, "price_jump", 0.5) == pytest.approx(3e-4)
+    assert factor_target(strengths, "depth_withdrawal", 2) == pytest.approx(1e-4)   # ratios: log scale
+
+
+def test_scale_plan_keeps_sites_sides_and_signs():
+    from src.labels.inject import scale_plan
+    raw = synthetic_raw()
+    strengths = {"depth_withdrawal": {"medium": 0.1}, "liquidity_collapse": {"medium": 0.1},
+                 "trade_burst": {"medium": 1e5}, "price_jump": {"medium": 1e-3}}
+    plan = pd.concat([one("depth_withdrawal", side="bids"), one("price_jump", sign=-1, start=T0 + 20)],
+                     ignore_index=True)
+    swept = scale_plan(raw, plan, strengths, [0.5, 1, 2])
+    assert len(swept) == 3 * len(plan)
+    for _, g in swept.groupby("factor"):
+        pd.testing.assert_frame_equal(g[["start_src_row", "type", "side", "sign"]].reset_index(drop=True),
+                                      plan[["start_src_row", "type", "side", "sign"]])
+    jump = swept[swept["type"] == "price_jump"].set_index("factor")["magnitude"]
+    assert jump[2] == pytest.approx(2 * jump[1])
+    depth = swept[swept["type"] == "depth_withdrawal"].set_index("factor")["magnitude"]
+    assert depth[0.5] < depth[1] < depth[2]            # bigger factor removes more depth

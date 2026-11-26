@@ -47,8 +47,7 @@ GAP_SECONDS = 1.5   # a step longer than this between rows counts as a recording
 # flows for ~19 rows, then a catch-up burst; 60 covers that for every coin.
 # This is noted for future training and evaluation, but not removed from the data.
 WARMUP_ROWS = 60
-# Zero-flow repeats in runs at least this long are stalls (BTC/ETH stalls are
-# 9-11 rows; genuinely quiet ADA seconds are mostly single repeats).
+# Zero-flow repeats in runs at least this long are stalls
 STALL_MIN_ROWS = 5
 
 _LEVELS = range(15)
