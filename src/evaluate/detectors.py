@@ -174,6 +174,59 @@ class RollingRobustZ(Detector):
         return out
 
 
+# Bounded or already-logged features keep their raw values; every other feature
+# gets a signed log so its heavy tail can't take over the forest's splits.
+IFOREST_RAW_PREFIXES = ("f_imbalance_", "f_trade_imb_", "f_depth5_")
+
+
+class IsolationForestDetector(Detector):
+    """Isolation Forest on the current second's features (NOTES.md Step 18).
+
+    Inputs: the same features as the rolling z-score. Unbounded features are
+    transformed with sign(x) * log1p(|x| / s), s = the feature's robust scale on
+    train, because the forest splits uniformly between each feature's min and
+    max: without it, the heaviest tail would decide most splits. Fitted once on
+    the training score points and frozen. Score = -score_samples (higher = more
+    anomalous); a row with any NaN feature is not scored. Contamination is
+    irrelevant: the harness sets the threshold from the alert budget.
+    """
+
+    def __init__(self, n_estimators: int = 200, max_samples: int = 256, seed: int = 0):
+        self.n_estimators, self.max_samples, self.seed = n_estimators, max_samples, seed
+        self.name = f"iforest_t{n_estimators}_s{max_samples}" + (f"_seed{seed}" if seed else "")
+
+    def transform(self, feats: pd.DataFrame) -> np.ndarray:
+        x = feats[self.cols].to_numpy(dtype=float, copy=True)   # never write into the caller's frame
+        x[:, self.log] = np.sign(x[:, self.log]) * np.log1p(np.abs(x[:, self.log]) / self.scale)
+        return x
+
+    def fit(self, train: pd.DataFrame) -> "IsolationForestDetector":
+        from sklearn.ensemble import IsolationForest
+        self.cols = [c for c in feature_columns(train) if c not in ROBUST_Z_DROP]
+        self.log = np.array([not c.startswith(IFOREST_RAW_PREFIXES) for c in self.cols])
+        _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
+        self.scale = np.where(scale[self.log] > 0, scale[self.log], 1.0)   # constant on train: plain log1p
+        x = self.transform(train)
+        x = x[np.isfinite(x).all(axis=1)]
+        self.forest = IsolationForest(n_estimators=self.n_estimators, max_samples=min(self.max_samples, len(x)),
+                                      random_state=self.seed).fit(x)
+        return self
+
+    def score(self, feats: pd.DataFrame) -> np.ndarray:
+        x = self.transform(feats)
+        ok = np.isfinite(x).all(axis=1)
+        out = np.full(len(x), np.nan)
+        if ok.any():
+            out[ok] = -self.forest.score_samples(x[ok])
+        return out
+
+
 BASELINES = {d.name: d for d in (RandomScore, MaxAbsZ, RecentVolatility)}
-LADDER = {RollingRobustZ(w).name: partial(RollingRobustZ, w) for w in (600, 3600, 14_400)}
+# Ladder models, as zero-argument factories. Step 1: three windows; step 2: the
+# tuning grid. Each step's variant is chosen on validation lift (NOTES.md).
+LADDER = {
+    **{RollingRobustZ(w).name: partial(RollingRobustZ, w) for w in (600, 3600, 14_400)},
+    **{IsolationForestDetector(t, m).name: partial(IsolationForestDetector, t, m)
+       for t in (100, 300) for m in (256, 1024, 4096)},
+}
 DETECTORS = {**BASELINES, **LADDER}

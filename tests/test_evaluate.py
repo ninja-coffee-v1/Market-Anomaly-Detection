@@ -142,8 +142,8 @@ def test_detector_scores_every_clean_row(name):
     feats, det = fitted_on_synthetic(name)
     score = det.score(feats)
     assert len(score) == len(feats)
-    clean = feats["score_point"] & feats["f_rv_30"].notna()
-    assert np.isfinite(score[clean.to_numpy()]).all()
+    full = feats["score_point"] & feats.filter(like="f_").notna().all(axis=1)   # every feature present
+    assert full.sum() > 50 and np.isfinite(score[full.to_numpy()]).all()
 
 
 # ---------------------------------------------------------------- rolling z-score / MAD
@@ -216,3 +216,58 @@ def test_robust_z_ignores_dropped_features_and_handles_zero_mad():
     d.loc[900, "f_ret_1s"] = 50.0             # MAD 0 -> mean-AD fallback gives a finite, large z
     z = det.score(d)[900]
     assert np.isfinite(z) and z > 10
+
+
+# ---------------------------------------------------------------- Isolation Forest
+
+def test_iforest_transform_logs_only_unbounded_features():
+    feats = compute_features(synthetic_raw(), TICK)
+    det = DETECTORS["iforest_t100_s256"]().fit(feats[feats["score_point"]])
+    x, raw = det.transform(feats), feats[det.cols].to_numpy(float)
+    bounded = ~det.log
+    assert {c for c, b in zip(det.cols, bounded) if b} == {
+        c for c in det.cols if c.startswith(("f_imbalance_", "f_trade_imb_", "f_depth5_"))}
+    np.testing.assert_array_equal(x[:, bounded], raw[:, bounded])
+    ok = np.isfinite(raw[:, det.log])
+    assert (np.sign(x[:, det.log][ok]) == np.sign(raw[:, det.log][ok])).all()     # sign kept
+    col = det.cols.index("f_trade_usd_10")                                       # monotone
+    order = np.argsort(raw[:, col])
+    v = x[order, col]
+    assert (np.diff(v[np.isfinite(v)]) >= 0).all()
+
+
+def test_iforest_ranks_an_extreme_row_above_typical_ones():
+    feats = compute_features(synthetic_raw(), TICK)
+    det = DETECTORS["iforest_t100_s256"]().fit(feats[feats["score_point"]])
+    full = feats["score_point"] & feats.filter(like="f_").notna().all(axis=1)
+    i = int(np.flatnonzero(full.to_numpy())[-1])
+    typical = np.nanmedian(det.score(feats))
+    odd = feats.copy()
+    odd.loc[i, ["f_trade_usd_10", "f_rv_30", "f_cancel_usd_10"]] *= 1_000
+    assert det.score(odd)[i] > typical
+    assert det.score(odd)[i] > det.score(feats)[i]
+
+
+def test_iforest_is_frozen_and_reproducible():
+    feats = compute_features(synthetic_raw(), TICK)
+    train = feats[feats["score_point"]]
+    a = DETECTORS["iforest_t100_s256"]().fit(train).score(feats)
+    b = DETECTORS["iforest_t100_s256"]().fit(train).score(feats)
+    np.testing.assert_array_equal(a, b)                    # fixed seed
+
+
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("name", sorted(DETECTORS))
+def test_scoring_never_changes_the_feature_table(name, copied):
+    """Detectors share one feature table in run.py: none may write into it.
+
+    Both memory layouts are tried: with pandas 3, to_numpy() on a copied frame
+    can return a writable VIEW, so an in-place edit would corrupt the table.
+    """
+    feats = compute_features(synthetic_raw(), TICK)
+    if copied:
+        feats = feats.copy()
+    det = DETECTORS[name]().fit(feats[feats["score_point"]])
+    before = feats.copy(deep=True)
+    det.score(feats)
+    pd.testing.assert_frame_equal(feats, before)
