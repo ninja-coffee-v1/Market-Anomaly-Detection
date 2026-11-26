@@ -271,3 +271,20 @@ def test_scoring_never_changes_the_feature_table(name, copied):
     before = feats.copy(deep=True)
     det.score(feats)
     pd.testing.assert_frame_equal(feats, before)
+
+
+
+def test_robust_z_scale_type_is_fixed_per_feature_on_train():
+    """A feature whose training MAD is 0 keeps a mean-AD scale even in a window
+    where >50% of values are tiny but non-zero (its MAD there is positive but
+    tiny). Deciding per window made 1 s returns score z ~ 200 on validation."""
+    df = long_feats()                                   # f_ret_1s: 80% exactly 0 -> training MAD 0
+    det = fitted(df)
+    assert det.use_meanad[det.cols.index("f_ret_1s")]
+    busy = df.copy()
+    rng = np.random.default_rng(2)
+    busy["f_ret_1s"] = np.where(rng.random(len(busy)) < 0.6, 1e-3 * rng.choice([-1, 1], len(busy)),
+                                rng.normal(size=len(busy)))   # 60% tiny moves: window MAD ~ 1e-3
+    busy.loc[900, "f_ret_1s"] = 1.0                    # an ordinary-sized value
+    z = det.score(busy)[900]
+    assert z < 5, z                                    # per-window MAD would give ~1,000 (or the floor)

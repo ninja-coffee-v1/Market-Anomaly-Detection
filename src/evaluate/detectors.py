@@ -114,12 +114,15 @@ def ladder_features(feats: pd.DataFrame) -> list[str]:
     return [c for c in feature_columns(feats) if c not in LADDER_DROP]
 
 
-def robust_scale(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def robust_scale(x: np.ndarray, use_meanad: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Per-column median and robust scale (NaN ignored).
 
-    Scale = 1.4826 x MAD; where the MAD is 0 (a feature that is usually exactly
-    its median, e.g. the 1 s return or a 1-tick spread), 1.2533 x the mean
-    absolute deviation instead.
+    Scale = 1.4826 x MAD, or 1.2533 x the mean absolute deviation for the
+    columns in `use_meanad`. Without `use_meanad`, mean-AD is used where the MAD
+    is 0 (a feature that is usually exactly its median, e.g. the 1 s return or
+    a 1-tick spread). Rolling models must fix `use_meanad` per feature on train:
+    deciding it per window makes the scale collapse when a window's MAD turns
+    "tiny but positive" (NOTES.md Step 17).
     """
     with warnings.catch_warnings():      # all-NaN columns -> NaN, silently
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -127,7 +130,9 @@ def robust_scale(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         dev = np.abs(x - med)
         mad = np.nanmedian(dev, axis=0)
         meanad = np.nanmean(dev, axis=0)
-    return med, np.where(mad > 0, MAD_TO_SD * mad, MEANAD_TO_SD * meanad)
+    if use_meanad is None:
+        use_meanad = ~(mad > 0)
+    return med, np.where(use_meanad, MEANAD_TO_SD * meanad, MAD_TO_SD * mad)
 
 
 class RollingRobustZ(Detector):
@@ -140,6 +145,8 @@ class RollingRobustZ(Detector):
     src_row, so the score of a row does not depend on where the table starts
     (as long as the table reaches `window` rows before the row's block).
 
+    Whether a feature's scale is MAD- or mean-AD-based is decided once, on
+    train (mean-AD where the training MAD is 0), and kept for every window.
     A feature is scored only if at least a quarter of its window is clean.
     The scale is floored at FLOOR x the feature's training scale, so a dead
     quiet hour can't make tiny moves look extreme.
@@ -155,7 +162,9 @@ class RollingRobustZ(Detector):
 
     def fit(self, train: pd.DataFrame) -> "RollingRobustZ":
         self.cols = ladder_features(train)
-        _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
+        x = train[self.cols].to_numpy(dtype=float)
+        med, scale = robust_scale(x)
+        self.use_meanad = ~(np.nanmedian(np.abs(x - med), axis=0) > 0)   # training MAD is 0
         self.floor = self.FLOOR * scale
         return self
 
@@ -173,7 +182,7 @@ class RollingRobustZ(Detector):
                 continue
             h0, h1 = np.searchsorted(src, [b0 - self.window, b0])
             hist = clean[h0:h1]
-            med, scale = robust_scale(hist)
+            med, scale = robust_scale(hist, self.use_meanad)
             enough = (~np.isnan(hist)).sum(axis=0) >= self.MIN_VALID * self.window
             scale = np.where(enough, np.fmax(scale, self.floor), np.nan)
             out[s:e] = max_abs_per_row((x[s:e] - med) / scale)
