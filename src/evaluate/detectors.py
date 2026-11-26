@@ -1,4 +1,5 @@
-"""Detector interface and the pre-registered alert baselines (docs/DESIGN.md).
+"""Detectors: the interface, the pre-registered alert baselines (docs/DESIGN.md)
+and the model ladder (rolling z-score/MAD, Isolation Forest).
 
 A detector turns the per-second feature table (src.features.build) into one
 anomaly score per row:
@@ -23,6 +24,7 @@ from functools import partial
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import IsolationForest
 
 
 class Detector:
@@ -98,14 +100,18 @@ class RecentVolatility(Detector):
         return feats["f_rv_30"].to_numpy(dtype=float)
 
 
-# Features left out of the rolling z-score:
+# Features left out of every ladder model (rungs differ in method, not inputs):
 #   f_best_level_empty  0/1 flag: MAD is 0, so any 1 is "infinitely" unusual
 #   f_trade_usd, f_cancel_usd, f_limit_usd  per-second flows: the catch-up row
 #       after a stall carries ~10 s of flow at once (F3 flag on max_abs_z).
 #       Their 10 s / 60 s windowed versions stay in.
-ROBUST_Z_DROP = ("f_best_level_empty", "f_trade_usd", "f_cancel_usd", "f_limit_usd")
+LADDER_DROP = ("f_best_level_empty", "f_trade_usd", "f_cancel_usd", "f_limit_usd")
 MAD_TO_SD = 1.4826       # MAD x this = standard deviation, for normal data
 MEANAD_TO_SD = 1.2533    # mean absolute deviation x this = standard deviation
+
+
+def ladder_features(feats: pd.DataFrame) -> list[str]:
+    return [c for c in feature_columns(feats) if c not in LADDER_DROP]
 
 
 def robust_scale(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -142,13 +148,13 @@ class RollingRobustZ(Detector):
     FLOOR = 0.1
     MIN_VALID = 0.25
 
-    def __init__(self, window: int = 3600):
+    def __init__(self, window: int):
         self.window = window
         self.history = window + self.REFRESH
         self.name = f"robust_z_{window // 60}m"
 
     def fit(self, train: pd.DataFrame) -> "RollingRobustZ":
-        self.cols = [c for c in feature_columns(train) if c not in ROBUST_Z_DROP]
+        self.cols = ladder_features(train)
         _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
         self.floor = self.FLOOR * scale
         return self
@@ -191,7 +197,7 @@ class IsolationForestDetector(Detector):
     irrelevant: the harness sets the threshold from the alert budget.
     """
 
-    def __init__(self, n_estimators: int = 200, max_samples: int = 256, seed: int = 0):
+    def __init__(self, n_estimators: int, max_samples: int, seed: int = 0):
         self.n_estimators, self.max_samples, self.seed = n_estimators, max_samples, seed
         self.name = f"iforest_t{n_estimators}_s{max_samples}" + (f"_seed{seed}" if seed else "")
 
@@ -201,8 +207,7 @@ class IsolationForestDetector(Detector):
         return x
 
     def fit(self, train: pd.DataFrame) -> "IsolationForestDetector":
-        from sklearn.ensemble import IsolationForest
-        self.cols = [c for c in feature_columns(train) if c not in ROBUST_Z_DROP]
+        self.cols = ladder_features(train)
         self.log = np.array([not c.startswith(IFOREST_RAW_PREFIXES) for c in self.cols])
         _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
         self.scale = np.where(scale[self.log] > 0, scale[self.log], 1.0)   # constant on train: plain log1p

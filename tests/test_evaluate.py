@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from src.evaluate import harness as H
-from src.evaluate.detectors import DETECTORS, ROBUST_Z_DROP, RollingRobustZ
+from src.evaluate.detectors import DETECTORS, LADDER_DROP, RollingRobustZ
 from src.features.build import compute_features
 from tests.test_features import TICK, synthetic_raw
 
@@ -154,7 +154,7 @@ WINDOW = 120   # short window so a small table holds several blocks of history
 def long_feats() -> pd.DataFrame:
     n = 1_000
     rng = np.random.default_rng(1)
-    cols = ["f_a", "f_b", "f_ret_1s"] + list(ROBUST_Z_DROP)
+    cols = ["f_a", "f_b", "f_ret_1s"] + list(LADDER_DROP)
     df = pd.DataFrame(rng.normal(size=(n, len(cols))), columns=cols)
     df["f_ret_1s"] = np.where(rng.random(n) < 0.8, 0.0, rng.normal(size=n))   # usually exactly 0: MAD = 0
     df["src_row"] = np.arange(n) + 7          # blocks not aligned with the table start
@@ -208,7 +208,7 @@ def test_robust_z_uses_only_clean_rows_before_its_block():
 def test_robust_z_ignores_dropped_features_and_handles_zero_mad():
     df = long_feats()
     det = fitted(df)
-    assert not set(ROBUST_Z_DROP) & set(det.cols)
+    assert not set(LADDER_DROP) & set(det.cols)
     base = det.score(df)
     d = df.copy()
     d["f_trade_usd"] = 1e9                     # dropped: no effect
