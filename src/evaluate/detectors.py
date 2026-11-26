@@ -242,5 +242,8 @@ LADDER = {
     **{RollingRobustZ(w).name: partial(RollingRobustZ, w) for w in (600, 3600, 14_400)},
     **{IsolationForestDetector(t, m).name: partial(IsolationForestDetector, t, m)
        for t in (100, 300) for m in (256, 1024, 4096)},
+    # step 2 winner (validation lift), re-fitted with other seeds to check stability
+    **{IsolationForestDetector(300, 256, seed).name: partial(IsolationForestDetector, 300, 256, seed)
+       for seed in (1, 2)},
 }
 DETECTORS = {**BASELINES, **LADDER}
