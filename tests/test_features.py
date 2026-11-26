@@ -128,3 +128,17 @@ def test_excluded_rows_are_not_score_points():
     out = compute_features(synthetic_raw(), TICK)
     assert not out.loc[out["exclude"], "score_point"].any()
     assert out.loc[~out["exclude"], "score_point"].all()
+
+
+def test_features_of_a_slice_match_the_full_table():
+    """A slice taken from the middle (its index doesn't start at 0) must give the
+    same features once its rows have full history. The evaluation's speed test
+    rebuilds features this way; label-aligned pandas assignment once filled
+    every rolling feature with NaN here."""
+    raw = synthetic_raw()
+    full = compute_features(raw, TICK)
+    part = compute_features(raw.iloc[230:], TICK)      # inside the segment after the gap
+    rows = slice(330 - 230, None)                       # >= 60 rows of history inside the slice
+    cols = feature_cols(full)
+    assert part.iloc[rows][cols].notna().any().all()
+    assert_same(full.iloc[330:], part.iloc[rows], cols)
