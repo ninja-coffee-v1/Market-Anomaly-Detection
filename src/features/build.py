@@ -100,7 +100,7 @@ def _first_nonempty(px: np.ndarray, notional: np.ndarray) -> np.ndarray:
 
 def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
     """Features and labels from raw rows of ONE coin, in recording order."""
-    raw = raw.copy()
+    raw = raw.reset_index(drop=True)   # positional: rolling Series below are 0-indexed
     raw.loc[raw["repeated"], FLOW_COLS] = 0.0   # neutralise stall copies
     rsr = raw["rows_since_restart"].to_numpy()
     seg_start = rsr == 0                        # first row after a gap: no previous row
