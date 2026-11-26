@@ -4,6 +4,7 @@ Usage (from the repo root, after features, natural labels and injections exist):
     python -m src.evaluate.run --symbol BTC                       # validation, all baselines
     python -m src.evaluate.run --symbol BTC --detectors recent_vol max_abs_z
     python -m src.evaluate.run --symbol BTC --factors             # + strength sweep (validation)
+    python -m src.evaluate.run --symbol BTC --detectors robust_z_60m --tag zmad   # own output file
     python -m src.evaluate.run --symbol BTC --split test --final  # ONCE, for the final results
 
 For every detector:
@@ -24,7 +25,8 @@ The test split is used once: `--split test` needs `--final`, refuses to run
 with uncommitted changes under src/ or docs/, and appends every use to
 reports/eval/TEST_USES.log.
 
-Writes reports/eval/{SYMBOL}_{split}.json and prints a summary.
+Writes reports/eval/{SYMBOL}_{split}.json (or {SYMBOL}_{split}_{TAG}.json with
+--tag, so runs don't overwrite each other) and prints a summary.
 """
 
 import argparse
@@ -187,7 +189,10 @@ def main() -> None:
     parser.add_argument("--factors", action="store_true", help="also evaluate the strength sweep (validation only)")
     parser.add_argument("--no-synthetic", action="store_true")
     parser.add_argument("--no-timing", action="store_true")
+    parser.add_argument("--tag", help="suffix for the output file name (letters, digits, - and _)")
     args = parser.parse_args()
+    if args.tag and not all(c.isalnum() or c in "-_" for c in args.tag):
+        raise SystemExit("--tag may only contain letters, digits, - and _")
     if args.split == "test":
         guard_test(args)
     if args.factors and args.split != "validation":
@@ -263,7 +268,7 @@ def main() -> None:
             report["detectors"][name]["speed"] = timing(raw, feats, tick, det)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"{args.symbol}_{args.split}.json"
+    path = OUT_DIR / f"{args.symbol}_{args.split}{'_' + args.tag if args.tag else ''}.json"
     path.write_text(json.dumps(report, indent=1, default=float))
     print_summary(report, periods)
     print(f"[done] {path.relative_to(ROOT)}")
