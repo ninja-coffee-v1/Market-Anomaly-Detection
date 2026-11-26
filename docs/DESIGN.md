@@ -145,6 +145,47 @@ the conclusion.
 - **Speed:** p50 and p99 time to score one snapshot, measured in the replay
   loop on a single consumer PC.
 
+### Evaluation rules (fixed in `src/evaluate/harness.py`)
+
+These fill in details the sections above leave open. Every detector, baseline
+included, is judged by this same code.
+
+- **What one alert is.** An alert fires at the first second whose score
+  reaches the threshold. No new alert can fire for the next **30 s** (the
+  horizon), so each alert's window (*t*, *t* + 30] is a separate event, and
+  "10 per day" means 10 events, not 10 seconds.
+- **Threshold.** Set on the uninjected validation split to give
+  10 × (validation rows / 86,400) alerts, then frozen for the test split and
+  for injected data. When many rows share the same score at the cut-off, the
+  threshold giving the count closest to the target is used (ties: fewer
+  alerts), and the detector's actual alert rate is reported next to its
+  results.
+- **Lift.** P(burst in (*t*, *t* + 30] | alert at *t*) ÷ P(burst at any score
+  point), within the same period, over seconds with a valid 30 s label. The
+  95% interval comes from a block bootstrap over clock hours. Differences from
+  each baseline use the same resampled hours (paired).
+- **Lead time.** For each burst onset, the time since the most recent alert at
+  most **300 s** before it. Reported as a histogram and as the share of onsets
+  with an alert in the previous 30, 60 and 300 s.
+- **Direction (exploratory).** Alerts carry no direction of their own. The
+  imbalance-sign rule (and a trade-flow-sign rule) is scored at alert moments
+  and at all moments. The question is whether direction is more predictable
+  after an alert.
+- **"Largest z-score" baseline.** For every feature, the mean and standard
+  deviation are fitted on the training score points and frozen. The score is
+  the largest |z| across all features.
+- **F3 check.** For each artefact marker (within 2 minutes of a 4-hour mark,
+  the row after a stall, the first 60 rows after a warm-up), the share of
+  alerts on it is compared with its share among all scorable rows. It is
+  flagged for investigation when alerts are at least 2× enriched on the marker
+  and a one-sided binomial test gives p < 0.05.
+- **Speed.** The time to rebuild the features from the last raw rows a
+  detector needs, plus the time to score the newest row. Measured on 1,000
+  random validation seconds.
+- **Test split.** The runner refuses the test split unless asked explicitly
+  (`--final`) and unless `src/` and `docs/` are committed. Every use is
+  logged with the commit hash.
+
 ## Model ladder
 
 Each step is reported, including steps that don't improve on the one before:
@@ -195,3 +236,4 @@ training data, imbalance alone predicts direction 60% of the time.)
 | 2026-11-24 | Stall copies inside a window are neutralised instead of the whole window being dropped. Made before any features or results existed. | Recorder stalls start every 129 rows (median), so the original rule kept only 49% of BTC rows with 30 s features and 30 s labels (29% with 60 s features). Stalls are also more frequent in busy minutes (66% of the busiest fifth contain one, against 40% of the quietest), so the original rule would have removed volatile periods preferentially and biased the main target. |
 | 2026-11-25 | Added a "recent volatility" alert baseline (S3 now requires beating all three) and an imbalance-only direction baseline. Made after exploring the training split only, before any detector was built or any validation/test data was evaluated. | Exploration of the training split showed volatility is strongly persistent (rank correlation 0.42 between past and next 30 s realised volatility), so a detector that only flags recent volatility could have met S2 and the original S3 without detecting anything unusual. Book imbalance alone predicts the next 30 s direction 60% of the time, so 50% was the wrong reference. |
 | 2026-11-25 | Defined the synthetic-injection protocol: strength levels (medium = natural 99.9th percentile), site selection, rate, 10 replicates, and the rule for counting a detection. This fills in detail the first version left open; it doesn't change any criterion. Made before any detector was built. | S1 refers to "medium-strength" anomalies, so what "medium" means had to be fixed before any detector was evaluated. |
+| 2026-11-26 | Fixed the evaluation rules the first version left open: what counts as one alert (30 s refractory), how ties at the threshold are handled, the exact lift and lead-time definitions (300 s limit), direction as a conditional test, the "largest z-score" baseline definition, the F3 flag rule, and how speed is measured. Made after running only the three baselines on validation, before any detector was built; the test split is untouched. | These choices change every model's numbers, so they had to be fixed before any detector is compared. The tie rule came from running the baselines: the "largest z-score" baseline's top scores include ~250 exactly tied rows (an empty best level is a rare 0/1 feature), so its alert count can't be set to exactly 20; it is reported at its actual rate (6 per day) rather than tie-broken. |
