@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from src.evaluate import harness as H
-from src.evaluate.detectors import DETECTORS, LADDER_DROP, RollingRobustZ
+from src.evaluate.detectors import BOCPD, DETECTORS, LADDER_DROP, RollingRobustZ
 from src.features.build import compute_features
 from tests.test_features import TICK, synthetic_raw
 
@@ -224,12 +224,13 @@ def test_iforest_transform_logs_only_unbounded_features():
     feats = compute_features(synthetic_raw(), TICK)
     det = DETECTORS["iforest_t100_s256"]().fit(feats[feats["score_point"]])
     x, raw = det.transform(feats), feats[det.cols].to_numpy(float)
-    bounded = ~det.log
+    bounded = ~det.transform.log
     assert {c for c, b in zip(det.cols, bounded) if b} == {
         c for c in det.cols if c.startswith(("f_imbalance_", "f_trade_imb_", "f_depth5_"))}
     np.testing.assert_array_equal(x[:, bounded], raw[:, bounded])
-    ok = np.isfinite(raw[:, det.log])
-    assert (np.sign(x[:, det.log][ok]) == np.sign(raw[:, det.log][ok])).all()     # sign kept
+    log = det.transform.log
+    ok = np.isfinite(raw[:, log])
+    assert (np.sign(x[:, log][ok]) == np.sign(raw[:, log][ok])).all()     # sign kept
     col = det.cols.index("f_trade_usd_10")                                       # monotone
     order = np.argsort(raw[:, col])
     v = x[order, col]
@@ -288,3 +289,66 @@ def test_robust_z_scale_type_is_fixed_per_feature_on_train():
     busy.loc[900, "f_ret_1s"] = 1.0                    # an ordinary-sized value
     z = det.score(busy)[900]
     assert z < 5, z                                    # per-window MAD would give ~1,000 (or the floor)
+
+
+
+# ---------------------------------------------------------------- BOCPD
+
+class SmallBOCPD(BOCPD):
+    """Same algorithm with short windows, so a small table holds several blocks."""
+    LOOKBACK = 120
+    RMAX = 120
+
+
+def one_feature(values: np.ndarray, clean: np.ndarray | None = None) -> pd.DataFrame:
+    n = len(values)
+    return pd.DataFrame({"f_a": values, "src_row": np.arange(n) + 7,
+                         "score_point": np.ones(n, bool) if clean is None else clean})
+
+
+def fitted_bocpd(df, gap=300):
+    det = SmallBOCPD(gap)
+    det.history = det.LOOKBACK + det.REFRESH
+    return det.fit(df[df["score_point"]])
+
+
+def test_bocpd_predictive_is_the_student_t():
+    from scipy import stats
+    det = SmallBOCPD(300)
+    mu = np.array([[0.0], [0.4], [-1.2]])
+    beta = np.array([[1.0], [2.5], [0.3]])
+    x = np.array([0.7])
+    got = det.log_predictive(x, mu, beta, np.arange(3))[:, 0]
+    for r in range(3):
+        k, a = det.KAPPA0 + r, det.ALPHA0 + r / 2
+        want = stats.t.logpdf(0.7, df=2 * a, loc=mu[r, 0], scale=np.sqrt(beta[r, 0] * (k + 1) / (a * k)))
+        assert got[r] == pytest.approx(want)
+
+
+def test_bocpd_flags_a_mean_shift_soon_after_it_and_not_before():
+    rng = np.random.default_rng(0)
+    v = rng.normal(size=1_000)
+    v[700:] += 6.0                                   # a clear regime change at row 700
+    df = one_feature(v)
+    score = fitted_bocpd(df).score(df)
+    p_recent = 1 - np.exp(-score)                     # score = -log P(no change in the last 10 s)
+    calm = p_recent[400:690]                         # a lone 3-sigma draw can spike briefly,
+    assert np.nanmedian(calm) < 0.05 and np.nanpercentile(calm, 95) < 0.5   # but calm stays low
+    assert np.nanmax(p_recent[700:715]) > 0.9        # detected within a few seconds
+
+
+def test_bocpd_is_causal_and_ignores_excluded_rows():
+    rng = np.random.default_rng(1)
+    clean = rng.random(1_000) > 0.1
+    df = one_feature(rng.normal(size=1_000), clean)
+    det = fitted_bocpd(df)
+    full = det.score(df)
+    for start, stop in ((0, 613), (300, 1000), (377, 801)):
+        part = det.score(df.iloc[start:stop])
+        kept = np.isfinite(part)
+        assert kept.sum() > 0
+        np.testing.assert_array_equal(part[kept], full[start:stop][kept])
+    d = df.copy()
+    d.loc[~clean, "f_a"] = 1e6                       # values on excluded rows: never used
+    np.testing.assert_array_equal(det.score(d), full)
+    assert np.isnan(full[~clean]).all()

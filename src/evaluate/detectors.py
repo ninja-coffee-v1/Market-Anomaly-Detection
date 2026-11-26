@@ -1,5 +1,5 @@
 """Detectors: the interface, the pre-registered alert baselines (docs/DESIGN.md)
-and the model ladder (rolling z-score/MAD, Isolation Forest).
+and the model ladder (rolling z-score/MAD, Isolation Forest, BOCPD).
 
 A detector turns the per-second feature table (src.features.build) into one
 anomaly score per row:
@@ -24,6 +24,7 @@ from functools import partial
 
 import numpy as np
 import pandas as pd
+from scipy.special import gammaln
 from sklearn.ensemble import IsolationForest
 
 
@@ -190,36 +191,47 @@ class RollingRobustZ(Detector):
 
 
 # Bounded or already-logged features keep their raw values; every other feature
-# gets a signed log so its heavy tail can't take over the forest's splits.
-IFOREST_RAW_PREFIXES = ("f_imbalance_", "f_trade_imb_", "f_depth5_")
+# gets a signed log so its heavy tail can't dominate (Isolation Forest, BOCPD).
+SIGNED_LOG_RAW_PREFIXES = ("f_imbalance_", "f_trade_imb_", "f_depth5_")
+
+
+class SignedLog:
+    """sign(x) * log1p(|x| / s) on unbounded features; s = robust scale on train.
+
+    Fitted once on train and frozen. A feature that is constant on train gets
+    plain log1p (s = 1).
+    """
+
+    def __init__(self, train: pd.DataFrame, cols: list[str]):
+        self.cols = cols
+        self.log = np.array([not c.startswith(SIGNED_LOG_RAW_PREFIXES) for c in cols])
+        _, scale = robust_scale(train[cols].to_numpy(dtype=float))
+        self.scale = np.where(scale[self.log] > 0, scale[self.log], 1.0)
+
+    def __call__(self, feats: pd.DataFrame) -> np.ndarray:
+        x = feats[self.cols].to_numpy(dtype=float, copy=True)   # never write into the caller's frame
+        x[:, self.log] = np.sign(x[:, self.log]) * np.log1p(np.abs(x[:, self.log]) / self.scale)
+        return x
 
 
 class IsolationForestDetector(Detector):
     """Isolation Forest on the current second's features (NOTES.md Step 18).
 
-    Inputs: the same features as the rolling z-score. Unbounded features are
-    transformed with sign(x) * log1p(|x| / s), s = the feature's robust scale on
-    train, because the forest splits uniformly between each feature's min and
-    max: without it, the heaviest tail would decide most splits. Fitted once on
-    the training score points and frozen. Score = -score_samples (higher = more
-    anomalous); a row with any NaN feature is not scored. Contamination is
-    irrelevant: the harness sets the threshold from the alert budget.
+    Inputs: the ladder features through SignedLog, because the forest splits
+    uniformly between each feature's min and max: without it, the heaviest tail
+    would decide most splits. Fitted once on the training score points and
+    frozen. Score = -score_samples (higher = more anomalous); a row with any
+    NaN feature is not scored. Contamination is irrelevant: the harness sets
+    the threshold from the alert budget.
     """
 
     def __init__(self, n_estimators: int, max_samples: int, seed: int = 0):
         self.n_estimators, self.max_samples, self.seed = n_estimators, max_samples, seed
         self.name = f"iforest_t{n_estimators}_s{max_samples}" + (f"_seed{seed}" if seed else "")
 
-    def transform(self, feats: pd.DataFrame) -> np.ndarray:
-        x = feats[self.cols].to_numpy(dtype=float, copy=True)   # never write into the caller's frame
-        x[:, self.log] = np.sign(x[:, self.log]) * np.log1p(np.abs(x[:, self.log]) / self.scale)
-        return x
-
     def fit(self, train: pd.DataFrame) -> "IsolationForestDetector":
         self.cols = ladder_features(train)
-        self.log = np.array([not c.startswith(IFOREST_RAW_PREFIXES) for c in self.cols])
-        _, scale = robust_scale(train[self.cols].to_numpy(dtype=float))
-        self.scale = np.where(scale[self.log] > 0, scale[self.log], 1.0)   # constant on train: plain log1p
+        self.transform = SignedLog(train, self.cols)
         x = self.transform(train)
         x = x[np.isfinite(x).all(axis=1)]
         self.forest = IsolationForest(n_estimators=self.n_estimators, max_samples=min(self.max_samples, len(x)),
@@ -235,9 +247,140 @@ class IsolationForestDetector(Detector):
         return out
 
 
+# ---------------------------------------------------------------- ladder step 3
+
+def _logsumexp(a: np.ndarray) -> float:
+    m = a.max()
+    return m + np.log(np.exp(a - m).sum())
+
+
+class BOCPD(Detector):
+    """Bayesian online changepoint detection (Adams & MacKay 2007)
+
+    Inputs: the ladder features through SignedLog, then standardised with the
+    training median and robust scale. Each feature has a Normal model with
+    unknown mean and variance (Normal-Gamma prior, Student-t predictive), and
+    features are combined assuming independence. Hazard = 1 / expected gap
+    between changepoints. Run lengths are capped at RMAX rows.
+
+    Score = -log P(the last changepoint was MORE than RECENT rows ago | data so
+    far): "the regime just changed". It ranks rows exactly like P(last change
+    <= RECENT rows ago), but keeps resolution near certainty, where that
+    probability rounds to 1.0 for ~1% of seconds (ties at the alert budget).
+
+    Bounded memory, so scores are exactly causal: every REFRESH rows (aligned on
+    src_row, like the rolling z-score), the recursion restarts LOOKBACK rows
+    before the block and runs forward through it. A row's score therefore
+    depends only on the last LOOKBACK + REFRESH rows. Excluded rows and rows
+    with a NaN feature are skipped: no update, and no score.
+    """
+    REFRESH = 60
+    LOOKBACK = 600
+    RMAX = 600
+    RECENT = 10
+    PRUNE = 100.0         # drop runs below e^-100 x the most likely run (see _run), for speed
+    MU0, KAPPA0, ALPHA0, BETA0 = 0.0, 1.0, 1.0, 1.0   # weak prior on the standardised scale
+
+    def __init__(self, expected_gap: int):
+        self.expected_gap = expected_gap
+        self.history = self.LOOKBACK + self.REFRESH
+        self.name = f"bocpd_h{expected_gap // 60}m"
+        r = np.arange(self.RMAX + 1)[:, None]          # run length r has seen r observations
+        kappa, alpha = self.KAPPA0 + r, self.ALPHA0 + r / 2
+        nu = 2 * alpha
+        self.log_c = gammaln((nu + 1) / 2) - gammaln(nu / 2) - 0.5 * np.log(nu * np.pi)
+        self.var_factor = (kappa + 1) / (alpha * kappa)  # predictive scale^2 = beta * this
+        self.inv_nu = 1 / nu
+        self.power = alpha + 0.5
+        self.shrink = kappa / (kappa + 1)               # posterior mean: shrink*mu + (1-shrink)*x
+
+    def fit(self, train: pd.DataFrame) -> "BOCPD":
+        self.cols = ladder_features(train)
+        self.transform = SignedLog(train, self.cols)
+        self.center, scale = robust_scale(self.transform(train))
+        self.spread = np.where(scale > 0, scale, 1.0)
+        return self
+
+    def standardise(self, feats: pd.DataFrame) -> np.ndarray:
+        return (self.transform(feats) - self.center) / self.spread
+
+    def log_predictive(self, x: np.ndarray, mu: np.ndarray, beta: np.ndarray, age: np.ndarray) -> np.ndarray:
+        """Student-t log density of x under each run's posterior, shape (runs, features).
+
+        A run of age r has seen r observations: df = 2 alpha_r, loc = mu,
+        scale^2 = beta (kappa_r + 1) / (alpha_r kappa_r).
+        """
+        var = beta * self.var_factor[age]
+        return (self.log_c[age] - 0.5 * np.log(var)
+                - self.power[age] * np.log1p((x - mu) ** 2 * self.inv_nu[age] / var))
+
+    def _run(self, z: np.ndarray, valid: np.ndarray) -> np.ndarray:
+        """Score after each valid row of z (see the class docstring); NaN elsewhere.
+
+        Each run is stored in a slot from its start until it ends, so nothing is
+        shifted per step. Runs whose log posterior falls more than PRUNE below
+        the most likely run are dropped (Adams & MacKay's suggested
+        approximation), except the most likely run older than RECENT, which
+        the score needs; runs longer than RMAX are dropped too.
+        """
+        log_h = np.log(1 / self.expected_gap)
+        log_1mh = np.log1p(-1 / self.expected_gap)
+        nf = z.shape[1]
+        cap = self.RMAX + 2
+        mu, beta = np.empty((cap, nf)), np.empty((cap, nf))
+        logw, age = np.empty(cap), np.empty(cap, dtype=np.int64)
+        free = list(range(1, cap))
+        act = np.array([0])
+        mu[0], beta[0], logw[0], age[0] = self.MU0, self.BETA0, 0.0, 0
+        out = np.full(len(z), np.nan)
+        for i in np.flatnonzero(valid):
+            x = z[i]
+            g = age[act]
+            dev = x - mu[act]
+            a = logw[act] + self.log_predictive(x, mu[act], beta[act], g).sum(axis=1)
+            cp = _logsumexp(a + log_h)
+            logw[act] = a + log_1mh                      # every existing run grows by one
+            sh = self.shrink[g]
+            beta[act] += sh * dev ** 2 / 2
+            mu[act] += (1 - sh) * dev
+            age[act] = g + 1
+            slot = free.pop()                            # the run that starts now
+            mu[slot], beta[slot], logw[slot], age[slot] = self.MU0, self.BETA0, cp, 0
+            act = np.append(act, slot)
+            too_long = age[act] > self.RMAX              # dropped before normalising, as in the exact version
+            free.extend(act[too_long].tolist())
+            act = act[~too_long]
+            logw[act] -= _logsumexp(logw[act])
+            old = age[act] > self.RECENT
+            out[i] = -_logsumexp(logw[act][old]) if old.any() else np.inf
+            weak = logw[act] < logw[act].max() - self.PRUNE
+            if old.any():                                # always keep the most likely long run, so
+                weak[np.flatnonzero(old)[np.argmax(logw[act][old])]] = False   # the score stays finite
+            free.extend(act[weak].tolist())
+            act = act[~weak]
+        return out
+
+    def score(self, feats: pd.DataFrame) -> np.ndarray:
+        z = self.standardise(feats)
+        valid = feats["score_point"].to_numpy() & np.isfinite(z).all(axis=1)
+        src = feats["src_row"].to_numpy()
+        block = src // self.REFRESH
+        starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
+        ends = np.r_[starts[1:], len(src)]
+        out = np.full(len(src), np.nan)
+        for s, e in zip(starts, ends):
+            b0 = block[s] * self.REFRESH
+            if src[0] > b0 - self.LOOKBACK:            # table doesn't reach back a full lookback
+                continue
+            h0 = np.searchsorted(src, b0 - self.LOOKBACK)
+            out[s:e] = self._run(z[h0:e], valid[h0:e])[s - h0:]
+        return out
+
+
 BASELINES = {d.name: d for d in (RandomScore, MaxAbsZ, RecentVolatility)}
 # Ladder models, as zero-argument factories. Step 1: three windows; step 2: the
-# tuning grid. Each step's variant is chosen on validation lift (NOTES.md).
+# tuning grid; step 3: three hazards (expected gap 5 min, 30 min, 2 h).
+# Each step's variant is chosen on validation lift (NOTES.md).
 LADDER = {
     **{RollingRobustZ(w).name: partial(RollingRobustZ, w) for w in (600, 3600, 14_400)},
     **{IsolationForestDetector(t, m).name: partial(IsolationForestDetector, t, m)
@@ -245,5 +388,6 @@ LADDER = {
     # step 2 winner (validation lift), re-fitted with other seeds to check stability
     **{IsolationForestDetector(300, 256, seed).name: partial(IsolationForestDetector, 300, 256, seed)
        for seed in (1, 2)},
+    **{BOCPD(g).name: partial(BOCPD, g) for g in (300, 1800, 7200)},
 }
 DETECTORS = {**BASELINES, **LADDER}
