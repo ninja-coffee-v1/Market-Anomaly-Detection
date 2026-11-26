@@ -78,6 +78,34 @@ def score_from(det, feats: pd.DataFrame, first: int) -> np.ndarray:
     return out
 
 
+def rescore_changed(det, base: np.ndarray, feats: pd.DataFrame, injected: pd.DataFrame) -> np.ndarray:
+    """Scores on `injected`, recomputing only what the injection can change.
+
+    Detectors are causal with bounded memory: the score of row j uses rows
+    j - history .. j only. So only rows within `history` after a row whose
+    features changed can differ; everywhere else the uninjected score `base`
+    is reused. Exactly equal to score_from(det, injected, ...) (checked against
+    full rescoring; NOTES.md Step 19)."""
+    cols = [c for c in feats.columns if c.startswith("f_")]
+    a, b = feats[cols].to_numpy(dtype=float), injected[cols].to_numpy(dtype=float)
+    changed = np.flatnonzero(~((a == b) | (np.isnan(a) & np.isnan(b))).all(axis=1))
+    out = base.copy()
+    if len(changed) == 0:
+        return out
+    # merge [c, c + history] intervals
+    starts, ends = [changed[0]], [changed[0] + det.history]
+    for c in changed[1:]:
+        if c <= ends[-1] + 1:
+            ends[-1] = max(ends[-1], c + det.history)
+        else:
+            starts.append(c); ends.append(c + det.history)
+    for lo, hi in zip(starts, ends):
+        hi = min(hi, len(out) - 1)
+        lo0 = max(0, lo - det.history)
+        out[lo:hi + 1] = det.score(injected.iloc[lo0:hi + 1])[lo - lo0:]
+    return out
+
+
 def guard_test(args) -> None:
     if not args.final:
         raise SystemExit("The test split is used once, for the final results. Re-run with --final.")
@@ -122,14 +150,14 @@ def natural(feats, t, eval_mask, alerts, periods):
 
 # ---------------------------------------------------------------- synthetic
 
-def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, log, group_col):
+def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log, group_col):
     """Recall per (group, type) and precision per detector, over all replicates in `log`.
 
     Injection changes book and flow columns only, never the artefact flags, so
-    the scorable rows are the same as in the uninjected data."""
+    the scorable rows are the same as in the uninjected data. Scores are
+    recomputed only where an injection can change them (rescore_changed)."""
     src_row = feats["src_row"].to_numpy()
     valid = feats["score_point"].to_numpy() & eval_mask
-    first = int(np.argmax(eval_mask))
     rows = {name: [] for name in dets}
     alert_tot = {name: [0, 0] for name in dets}   # [alerts, detections]
     keys = ["replicate"] + (["factor"] if "factor" in log.columns else [])
@@ -137,7 +165,7 @@ def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, log, group_col):
         t0 = time.perf_counter()
         fi = compute_features(apply_injections(raw, lg), tick)
         for name, det in dets.items():
-            alerts = H.alert_rows(score_from(det, fi, first), valid, t, thresholds[name])
+            alerts = H.alert_rows(rescore_changed(det, base_scores[name], feats, fi), valid, t, thresholds[name])
             detected, true_alert = H.match_injections(src_row[alerts], lg)
             rows[name].append(lg.assign(detected=detected))
             alert_tot[name][0] += len(alerts)
@@ -172,7 +200,7 @@ def timing(raw, feats, tick, det) -> dict:
     ms = []
     for i in pick:
         t0 = time.perf_counter()
-        det.score(compute_features(raw.iloc[i - span:i + 1], tick))[-1]
+        det.score_last(compute_features(raw.iloc[i - span:i + 1], tick))
         ms.append(1000 * (time.perf_counter() - t0))
     return {"p50_ms": float(np.percentile(ms, 50)), "p99_ms": float(np.percentile(ms, 99)), "n": len(ms),
             "method": f"compute_features on the last {span + 1} raw rows + score the newest row"}
@@ -208,7 +236,11 @@ def main() -> None:
 
     dets = {name: DETECTORS[name]().fit(feats[(split == "train") & sp]) for name in args.detectors}
     is_val = split == "validation"
-    scores = {name: score_from(det, feats, int(np.argmax(is_val))) for name, det in dets.items()}  # val precedes test
+    scores = {}
+    for name, det in dets.items():                      # validation precedes test: score from there
+        t0 = time.perf_counter()
+        scores[name] = score_from(det, feats, int(np.argmax(is_val)))
+        print(f"  scored {name} ({time.perf_counter() - t0:.0f}s)", flush=True)
 
     # thresholds: uninjected validation, 10 alerts per day, frozen
     target = H.budget(int(is_val.sum()))
@@ -260,7 +292,7 @@ def main() -> None:
     for key, file, group in runs:
         log = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_{file}.parquet').as_posix()}'").df()
         print(f"{key} on {args.split}:")
-        res = synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, log[log["split"] == args.split], group)
+        res = synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, scores, log[log["split"] == args.split], group)
         for name in dets:
             report["detectors"][name][key] = res[name]
     if not args.no_timing:

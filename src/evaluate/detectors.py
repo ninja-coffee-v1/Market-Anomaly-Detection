@@ -38,6 +38,10 @@ class Detector:
     def score(self, feats: pd.DataFrame) -> np.ndarray:
         raise NotImplementedError
 
+    def score_last(self, feats: pd.DataFrame) -> float:
+        """Score of the newest row only (the speed test). Must equal score(feats)[-1]."""
+        return float(self.score(feats)[-1])
+
 
 def feature_columns(feats: pd.DataFrame) -> list[str]:
     return [c for c in feats.columns if c.startswith("f_")]
@@ -136,7 +140,43 @@ def robust_scale(x: np.ndarray, use_meanad: np.ndarray | None = None) -> tuple[n
     return med, np.where(use_meanad, MEANAD_TO_SD * meanad, MAD_TO_SD * mad)
 
 
-class RollingRobustZ(Detector):
+class MinuteBlockDetector(Detector):
+    """Base for detectors whose statistics restart every minute from a fixed lookback.
+
+    Every REFRESH rows (one minute, aligned on src_row), a block's computation
+    starts `lookback` rows before the block and runs through it. A row's score
+    therefore depends only on the last lookback + REFRESH rows: exactly causal,
+    and the scored table can start anywhere. Subclasses set `lookback` and use
+    blocks() in score().
+    """
+    REFRESH = 60
+    lookback: int
+
+    @property
+    def history(self) -> int:
+        return self.lookback + self.REFRESH
+
+    def blocks(self, src: np.ndarray):
+        """(start, end, lookback_start) row positions for each minute block whose
+        full lookback is in the table; other blocks are skipped (scores stay NaN)."""
+        block = src // self.REFRESH
+        starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
+        ends = np.r_[starts[1:], len(src)]
+        for s, e in zip(starts, ends):
+            b0 = block[s] * self.REFRESH
+            if src[0] > b0 - self.lookback:
+                continue
+            yield s, e, np.searchsorted(src, b0 - self.lookback)
+
+    def score_last(self, feats: pd.DataFrame) -> float:
+        """Only the newest row's block: start the table one lookback before it, so
+        earlier blocks lack a full lookback and are skipped (same value)."""
+        src = feats["src_row"].to_numpy()
+        h0 = np.searchsorted(src, src[-1] // self.REFRESH * self.REFRESH - self.lookback)
+        return float(self.score(feats.iloc[h0:])[-1])
+
+
+class RollingRobustZ(MinuteBlockDetector):
     """Rolling z-score / MAD per feature; score = the largest |z|.
 
     Every REFRESH rows (one minute), each feature's median and robust scale are
@@ -152,13 +192,11 @@ class RollingRobustZ(Detector):
     The scale is floored at FLOOR x the feature's training scale, so a dead
     quiet hour can't make tiny moves look extreme.
     """
-    REFRESH = 60
     FLOOR = 0.1
     MIN_VALID = 0.25
 
     def __init__(self, window: int):
-        self.window = window
-        self.history = window + self.REFRESH
+        self.window = self.lookback = window
         self.name = f"robust_z_{window // 60}m"
 
     def fit(self, train: pd.DataFrame) -> "RollingRobustZ":
@@ -172,17 +210,9 @@ class RollingRobustZ(Detector):
     def score(self, feats: pd.DataFrame) -> np.ndarray:
         x = feats[self.cols].to_numpy(dtype=float)
         clean = np.where(feats["score_point"].to_numpy()[:, None], x, np.nan)
-        src = feats["src_row"].to_numpy()
-        block = src // self.REFRESH
-        starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
-        ends = np.r_[starts[1:], len(src)]
-        out = np.full(len(src), np.nan)
-        for s, e in zip(starts, ends):
-            b0 = block[s] * self.REFRESH
-            if src[0] > b0 - self.window:          # table doesn't reach back a full window
-                continue
-            h0, h1 = np.searchsorted(src, [b0 - self.window, b0])
-            hist = clean[h0:h1]
+        out = np.full(len(x), np.nan)
+        for s, e, h0 in self.blocks(feats["src_row"].to_numpy()):
+            hist = clean[h0:s]                      # the window before the block
             med, scale = robust_scale(hist, self.use_meanad)
             enough = (~np.isnan(hist)).sum(axis=0) >= self.MIN_VALID * self.window
             scale = np.where(enough, np.fmax(scale, self.floor), np.nan)
@@ -254,7 +284,7 @@ def _logsumexp(a: np.ndarray) -> float:
     return m + np.log(np.exp(a - m).sum())
 
 
-class BOCPD(Detector):
+class BOCPD(MinuteBlockDetector):
     """Bayesian online changepoint detection (Adams & MacKay 2007)
 
     Inputs: the ladder features through SignedLog, then standardised with the
@@ -274,7 +304,6 @@ class BOCPD(Detector):
     depends only on the last LOOKBACK + REFRESH rows. Excluded rows and rows
     with a NaN feature are skipped: no update, and no score.
     """
-    REFRESH = 60
     LOOKBACK = 600
     RMAX = 600
     RECENT = 10
@@ -283,7 +312,7 @@ class BOCPD(Detector):
 
     def __init__(self, expected_gap: int):
         self.expected_gap = expected_gap
-        self.history = self.LOOKBACK + self.REFRESH
+        self.lookback = self.LOOKBACK
         self.name = f"bocpd_h{expected_gap // 60}m"
         r = np.arange(self.RMAX + 1)[:, None]          # run length r has seen r observations
         kappa, alpha = self.KAPPA0 + r, self.ALPHA0 + r / 2
@@ -363,16 +392,8 @@ class BOCPD(Detector):
     def score(self, feats: pd.DataFrame) -> np.ndarray:
         z = self.standardise(feats)
         valid = feats["score_point"].to_numpy() & np.isfinite(z).all(axis=1)
-        src = feats["src_row"].to_numpy()
-        block = src // self.REFRESH
-        starts = np.flatnonzero(np.r_[True, block[1:] != block[:-1]])
-        ends = np.r_[starts[1:], len(src)]
-        out = np.full(len(src), np.nan)
-        for s, e in zip(starts, ends):
-            b0 = block[s] * self.REFRESH
-            if src[0] > b0 - self.LOOKBACK:            # table doesn't reach back a full lookback
-                continue
-            h0 = np.searchsorted(src, b0 - self.LOOKBACK)
+        out = np.full(len(z), np.nan)
+        for s, e, h0 in self.blocks(feats["src_row"].to_numpy()):
             out[s:e] = self._run(z[h0:e], valid[h0:e])[s - h0:]
         return out
 

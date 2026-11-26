@@ -307,9 +307,7 @@ def one_feature(values: np.ndarray, clean: np.ndarray | None = None) -> pd.DataF
 
 
 def fitted_bocpd(df, gap=300):
-    det = SmallBOCPD(gap)
-    det.history = det.LOOKBACK + det.REFRESH
-    return det.fit(df[df["score_point"]])
+    return SmallBOCPD(gap).fit(df[df["score_point"]])
 
 
 def test_bocpd_predictive_is_the_student_t():
@@ -352,3 +350,17 @@ def test_bocpd_is_causal_and_ignores_excluded_rows():
     d.loc[~clean, "f_a"] = 1e6                       # values on excluded rows: never used
     np.testing.assert_array_equal(det.score(d), full)
     assert np.isnan(full[~clean]).all()
+
+
+
+def test_score_last_equals_the_full_score_for_block_detectors():
+    """The speed test times score_last(); it must give exactly score()[-1]."""
+    rng = np.random.default_rng(3)
+    clean = rng.random(1_000) > 0.1
+    df = one_feature(rng.normal(size=1_000), clean)
+    for det in (fitted_bocpd(df), fitted(long_feats())):
+        data = df if isinstance(det, BOCPD) else long_feats()
+        full = det.score(data)
+        for k in (400, 437, 480, 659, 999):
+            last = det.score_last(data.iloc[:k + 1])
+            assert (np.isnan(last) and np.isnan(full[k])) or last == full[k], (type(det).__name__, k)
