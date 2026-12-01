@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.features.build import compute_features
+from src.features.build import _level_arrays, compute_features
 from src.labels.inject import (DURATION, POST_WINDOW, apply_injections, candidate_sites, draw_sites,
-                               removal_fraction)
+                               jump_ticks, removal_fraction)
 from src.ingest.load import WARMUP_ROWS
 from tests.test_features import GAP_ROW, STALL, TICK, synthetic_raw
 
@@ -25,7 +25,7 @@ def one(typ, side="asks", magnitude=0.5, sign=1, start=T0):
 @pytest.mark.parametrize("typ", ["depth_withdrawal", "trade_burst", "liquidity_collapse"])
 def test_injection_only_touches_its_window(typ):
     raw = synthetic_raw()
-    out = apply_injections(raw, one(typ, side="both" if typ == "liquidity_collapse" else "asks"))
+    out = apply_injections(raw, one(typ, side="both" if typ == "liquidity_collapse" else "asks"), TICK)
     changed = (out != raw).any(axis=1).to_numpy().nonzero()[0]
     assert changed.min() >= T0
     assert changed.max() <= T0 + DURATION[typ]   # the window, plus the row where depth returns
@@ -35,14 +35,14 @@ def test_injection_never_changes_features_before_it():
     raw = synthetic_raw()
     log = pd.concat([one("depth_withdrawal"), one("trade_burst", start=T0 + 20), one("price_jump", start=T0 + 30)])
     before = compute_features(raw, TICK).iloc[:T0]
-    after = compute_features(apply_injections(raw, log), TICK).iloc[:T0]
+    after = compute_features(apply_injections(raw, log, TICK), TICK).iloc[:T0]
     cols = [c for c in before.columns if c.startswith("f_")]
     pd.testing.assert_frame_equal(before[cols], after[cols])
 
 
 def test_depth_withdrawal_removes_the_fraction_and_logs_flows():
     raw = synthetic_raw()
-    out = apply_injections(raw, one("depth_withdrawal", side="bids", magnitude=0.8))
+    out = apply_injections(raw, one("depth_withdrawal", side="bids", magnitude=0.8), TICK)
     win = slice(T0, T0 + DURATION["depth_withdrawal"])
     for k in range(5):
         np.testing.assert_allclose(out[f"bids_notional_{k}"].iloc[win], 0.2 * raw[f"bids_notional_{k}"].iloc[win])
@@ -53,19 +53,42 @@ def test_depth_withdrawal_removes_the_fraction_and_logs_flows():
 
 def test_trade_burst_hits_the_named_side():
     raw = synthetic_raw()
-    out = apply_injections(raw, one("trade_burst", side="asks", magnitude=1e5))   # hitting asks = buys
+    out = apply_injections(raw, one("trade_burst", side="asks", magnitude=1e5), TICK)   # hitting asks = buys
     win = slice(T0, T0 + DURATION["trade_burst"])
     np.testing.assert_allclose(out["buys"].iloc[win], raw["buys"].iloc[win] + 1e5)
     assert (out["sells"] == raw["sells"]).all()
 
 
-def test_price_jump_persists_to_the_gap_and_stops_there():
+def test_price_jump_shifts_every_price_by_whole_ticks_until_the_gap():
     raw = synthetic_raw()
-    out = apply_injections(raw, one("price_jump", magnitude=0.001, sign=-1))
-    np.testing.assert_allclose(out["midpoint"].iloc[T0:GAP_ROW], raw["midpoint"].iloc[T0:GAP_ROW] * np.exp(-0.001))
-    assert (out["midpoint"].iloc[GAP_ROW:] == raw["midpoint"].iloc[GAP_ROW:]).all()
+    out = apply_injections(raw, one("price_jump", magnitude=0.001, sign=-1), TICK)
+    k = jump_ticks(raw["midpoint"].iat[T0], -1, 0.001, TICK)
+    assert k == -round(raw["midpoint"].iat[T0] * -np.expm1(-0.001) / TICK)   # 0.001 at ~$50k: ~ -5,000 ticks
+    jumped = slice(T0, GAP_ROW)
+    np.testing.assert_allclose(out["midpoint"].iloc[jumped], raw["midpoint"].iloc[jumped] + k * TICK, rtol=1e-15)
+    assert (out.iloc[GAP_ROW:] == raw.iloc[GAP_ROW:]).all().all()      # stops at the gap
+    assert (out.iloc[:T0] == raw.iloc[:T0]).all().all()
+    assert (out["spread"] == raw["spread"]).all()
+    for side in ("bids", "asks"):
+        px0, usd0, q0 = _level_arrays(raw, side, TICK)
+        px1, usd1, q1 = _level_arrays(out, side, TICK)
+        assert (px1[jumped] == px0[jumped] + k).all()                  # every level, exactly k ticks
+        np.testing.assert_allclose(q1, q0, rtol=1e-12)                 # coin quantities kept
     feats = compute_features(out, TICK)
-    assert feats["f_ret_1s"].iat[T0] == pytest.approx(-0.001 + compute_features(raw, TICK)["f_ret_1s"].iat[T0])
+    assert feats["f_ret_1s"].iat[T0] == pytest.approx(-0.001 + compute_features(raw, TICK)["f_ret_1s"].iat[T0], abs=1e-6)
+
+
+def test_price_jump_leaves_tick_features_unchanged_after_it():
+    """Off-grid prices used to change tick-rounded features for the rest of the segment."""
+    raw = synthetic_raw()
+    before = compute_features(raw, TICK)
+    after = compute_features(apply_injections(raw, one("price_jump", magnitude=0.001, sign=1), TICK), TICK)
+    for col in ("f_eff_spread_ticks", "f_spread_ticks", "f_best_level_empty"):
+        pd.testing.assert_series_equal(before[col], after[col])
+    later = slice(T0 + 1, None)    # the jump row itself has genuine OFI; afterwards only the USD conversion changes
+    for col in ("f_ofi_l0", "f_ofi_l5"):
+        np.testing.assert_allclose((after[col] / after["mid"]).iloc[later], (before[col] / before["mid"]).iloc[later],
+                                   rtol=1e-9)
 
 
 def test_removal_fraction_reaches_the_target_ratio():

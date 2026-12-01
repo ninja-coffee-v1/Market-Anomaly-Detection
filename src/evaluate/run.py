@@ -4,6 +4,7 @@ Usage (from the repo root, after features, natural labels and injections exist):
     python -m src.evaluate.run --symbol BTC                       # validation, all baselines
     python -m src.evaluate.run --symbol BTC --detectors recent_vol max_abs_z
     python -m src.evaluate.run --symbol BTC --factors             # + strength sweep (validation)
+    python -m src.evaluate.run --symbol BTC --factors --workers 4 # same results, 4 processes
     python -m src.evaluate.run --symbol BTC --detectors robust_z_60m --tag zmad   # own output file
     python -m src.evaluate.run --symbol BTC --split test --final  # ONCE, for the final results
 
@@ -33,6 +34,8 @@ import argparse
 import json
 import subprocess
 import time
+import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,6 +56,7 @@ OUT_DIR = ROOT / "reports" / "eval"
 CRASH_DAY = "2021-04-18"
 TIMING_N = 1000
 FEATURE_LOOKBACK = 61     # longest trailing feature window + the row before it
+RESCORE_RTOL = 1e-9       # feature differences below this x the column maximum are rounding noise
 
 
 def load(con: duckdb.DuckDBPyConnection, symbol: str) -> pd.DataFrame:
@@ -78,17 +82,35 @@ def score_from(det, feats: pd.DataFrame, first: int) -> np.ndarray:
     return out
 
 
+def changed_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Rows where any column of `b` differs from `a` by more than RESCORE_RTOL x
+    that column's largest finite |value| in `a`, or differs in NaN/inf status.
+
+    pandas' rolling sums keep a running total, so adding and later removing an
+    injected value leaves last-digit noise in every later window. That noise
+    scales with the column's size, not with each value (OFI sums near zero
+    have per-value relative noise up to 4e-6), hence the per-column scale.
+    Measured on BTC validation: noise at most 1.3e-11 x the column maximum
+    (NOTES.md Step 20)."""
+    fin_a, fin_b = np.isfinite(a), np.isfinite(b)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN columns
+        scale = np.nan_to_num(np.nanmax(np.where(fin_a, np.abs(a), np.nan), axis=0), nan=0.0)
+    with np.errstate(invalid="ignore"):
+        close = ((a == b) | (np.isnan(a) & np.isnan(b))
+                 | (fin_a & fin_b & (np.abs(a - b) <= RESCORE_RTOL * scale)))
+    return np.flatnonzero(~close.all(axis=1))
+
+
 def rescore_changed(det, base: np.ndarray, feats: pd.DataFrame, injected: pd.DataFrame) -> np.ndarray:
     """Scores on `injected`, recomputing only what the injection can change.
 
     Detectors are causal with bounded memory: the score of row j uses rows
     j - history .. j only. So only rows within `history` after a row whose
-    features changed can differ; everywhere else the uninjected score `base`
-    is reused. Exactly equal to score_from(det, injected, ...) (checked against
-    full rescoring; NOTES.md Step 19)."""
+    features changed (changed_rows) can differ; everywhere else the uninjected
+    score `base` is reused. Alerts match full rescoring (NOTES.md Steps 19-20)."""
     cols = [c for c in feats.columns if c.startswith("f_")]
-    a, b = feats[cols].to_numpy(dtype=float), injected[cols].to_numpy(dtype=float)
-    changed = np.flatnonzero(~((a == b) | (np.isnan(a) & np.isnan(b))).all(axis=1))
+    changed = changed_rows(feats[cols].to_numpy(dtype=float), injected[cols].to_numpy(dtype=float))
     out = base.copy()
     if len(changed) == 0:
         return out
@@ -150,27 +172,65 @@ def natural(feats, t, eval_mask, alerts, periods):
 
 # ---------------------------------------------------------------- synthetic
 
-def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log, group_col):
+_STATE: dict = {}   # what one injected copy needs; set once per worker process
+
+
+def _set_state(state: dict) -> None:
+    _STATE.clear()
+    _STATE.update(state)
+
+
+def _one_copy(lg: pd.DataFrame) -> tuple[dict, float]:
+    """Inject one copy, rebuild its features, and apply each frozen threshold.
+    Returns {detector: (detected per injection, alerts, true alerts)} and the seconds taken."""
+    s = _STATE
+    t0 = time.perf_counter()
+    fi = compute_features(apply_injections(s["raw"], lg, s["tick"]), s["tick"])
+    res = {}
+    for name, det in s["dets"].items():
+        scores = rescore_changed(det, s["base_scores"][name], s["feats"], fi)
+        alerts = H.alert_rows(scores, s["valid"], s["t"], s["thresholds"][name])
+        detected, true_alert = H.match_injections(s["src_row"][alerts], lg)
+        res[name] = (detected, len(alerts), int(true_alert.sum()))
+    return res, time.perf_counter() - t0
+
+
+def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log, group_col, workers=1):
     """Recall per (group, type) and precision per detector, over all replicates in `log`.
 
     Injection changes book and flow columns only, never the artefact flags, so
     the scorable rows are the same as in the uninjected data. Scores are
-    recomputed only where an injection can change them (rescore_changed)."""
-    src_row = feats["src_row"].to_numpy()
-    valid = feats["score_point"].to_numpy() & eval_mask
+    recomputed only where an injection can change them (rescore_changed).
+    With workers > 1 the injected copies run in separate processes; results
+    are combined in the same (sorted) order as a serial run, so the output is
+    identical (checked; NOTES.md Step 20)."""
+    state = {"raw": raw, "feats": feats, "t": t, "tick": tick, "dets": dets, "thresholds": thresholds,
+             "base_scores": base_scores, "src_row": feats["src_row"].to_numpy(),
+             "valid": feats["score_point"].to_numpy() & eval_mask}
+    keys = ["replicate"] + (["factor"] if "factor" in log.columns else [])
+    groups = list(log.groupby(keys, sort=True))
+    results = {}
+    if workers > 1:
+        with ProcessPoolExecutor(workers, initializer=_set_state, initargs=(state,)) as pool:
+            futures = {pool.submit(_one_copy, lg): key for key, lg in groups}
+            for done, fut in enumerate(as_completed(futures), 1):
+                results[futures[fut]] = fut.result()
+                print(f"  synthetic {futures[fut]}: {done}/{len(groups)} copies "
+                      f"({results[futures[fut]][1]:.0f}s)", flush=True)
+    else:
+        _set_state(state)
+        for key, lg in groups:
+            results[key] = _one_copy(lg)
+            print(f"  synthetic {key}: {len(lg)} injections ({results[key][1]:.0f}s)", flush=True)
+        _STATE.clear()
+
     rows = {name: [] for name in dets}
     alert_tot = {name: [0, 0] for name in dets}   # [alerts, detections]
-    keys = ["replicate"] + (["factor"] if "factor" in log.columns else [])
-    for key, lg in log.groupby(keys, sort=True):
-        t0 = time.perf_counter()
-        fi = compute_features(apply_injections(raw, lg), tick)
-        for name, det in dets.items():
-            alerts = H.alert_rows(rescore_changed(det, base_scores[name], feats, fi), valid, t, thresholds[name])
-            detected, true_alert = H.match_injections(src_row[alerts], lg)
+    for key, lg in groups:                         # sorted order, whatever order the copies finished in
+        for name, (detected, n_alerts, n_true) in results[key][0].items():
             rows[name].append(lg.assign(detected=detected))
-            alert_tot[name][0] += len(alerts)
-            alert_tot[name][1] += int(true_alert.sum())
-        print(f"  synthetic {key}: {len(lg)} injections ({time.perf_counter() - t0:.0f}s)")
+            alert_tot[name][0] += n_alerts
+            alert_tot[name][1] += n_true
     out = {}
     for name in dets:
         d = pd.concat(rows[name], ignore_index=True)
@@ -217,6 +277,8 @@ def main() -> None:
     parser.add_argument("--factors", action="store_true", help="also evaluate the strength sweep (validation only)")
     parser.add_argument("--no-synthetic", action="store_true")
     parser.add_argument("--no-timing", action="store_true")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="processes for the synthetic evaluation (same results as 1, faster)")
     parser.add_argument("--tag", help="suffix for the output file name (letters, digits, - and _)")
     args = parser.parse_args()
     if args.tag and not all(c.isalnum() or c in "-_" for c in args.tag):
@@ -292,7 +354,8 @@ def main() -> None:
     for key, file, group in runs:
         log = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_{file}.parquet').as_posix()}'").df()
         print(f"{key} on {args.split}:")
-        res = synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, scores, log[log["split"] == args.split], group)
+        res = synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, scores, log[log["split"] == args.split], group,
+                        workers=args.workers)
         for name in dets:
             report["detectors"][name][key] = res[name]
     if not args.no_timing:

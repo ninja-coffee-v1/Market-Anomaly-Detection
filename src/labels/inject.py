@@ -13,8 +13,10 @@ Types (each on one randomly chosen side unless stated):
   trade_burst         extra aggressive volume on one side for 5 s
   liquidity_collapse  the best level on BOTH sides loses a fraction of its
                       depth for 5 s, then it returns
-  price_jump          the mid-price (and with it every level price) shifts
-                      permanently from t0 onwards, within the recording segment
+  price_jump          the mid-price and every level price shift by the same whole
+                      number of ticks (closest to the target log return at t0),
+                      permanently from t0 onwards, within the recording segment;
+                      levels keep their coin quantities
 
 Strengths are calibrated on the TRAINING split, against the natural quantity
 each type most resembles, at its p99 / p99.9 / p99.99 ("subtle" / "medium" /
@@ -211,7 +213,30 @@ def scale_plan(raw: pd.DataFrame, plan: pd.DataFrame, strengths: dict, factors: 
         out.append(p)
     return pd.concat(out, ignore_index=True)
 
-def apply_injections(raw: pd.DataFrame, log: pd.DataFrame) -> pd.DataFrame:
+def jump_ticks(mid: float, sign: int, log_jump: float, tick: float) -> int:
+    """Signed whole number of ticks closest to a log jump of sign * log_jump at `mid` (at least 1)."""
+    return sign * max(1, int(round(abs(mid * np.expm1(sign * log_jump)) / tick)))
+
+
+def shift_prices(out: pd.DataFrame, rows: pd.Index, shift: float) -> None:
+    """Move the mid and every level price in `rows` by `shift` (USD, a whole number of ticks), in place.
+
+    The book keeps its shape: each level's distance is recomputed so its price
+    moves by exactly `shift`, staying on the tick grid, and each level keeps its
+    coin quantity (USD notional scales with the price). The quoted spread is unchanged."""
+    mid = out.loc[rows, "midpoint"].to_numpy()[:, None]
+    new_mid = mid + shift
+    for side in ("bids", "asks"):
+        dcols = [f"{side}_distance_{k}" for k in range(N_LEVELS)]
+        ncols = [f"{side}_notional_{k}" for k in range(N_LEVELS)]
+        price = mid * (1 + out.loc[rows, dcols].to_numpy())
+        new_price = price + shift
+        out.loc[rows, dcols] = new_price / new_mid - 1
+        out.loc[rows, ncols] = out.loc[rows, ncols].to_numpy() * (new_price / price)
+    out.loc[rows, "midpoint"] = new_mid[:, 0]
+
+
+def apply_injections(raw: pd.DataFrame, log: pd.DataFrame, tick: float) -> pd.DataFrame:
     """Return a copy of `raw` (one coin, recording order) with `log` applied."""
     out = raw.copy()
     pos_of = pd.Series(np.arange(len(out)), index=out["src_row"].to_numpy())
@@ -229,11 +254,12 @@ def apply_injections(raw: pd.DataFrame, log: pd.DataFrame) -> pd.DataFrame:
             col = "buys" if inj.side == "asks" else "sells"   # hitting the asks = buying
             out.loc[out.index[rows], col] += inj.magnitude
         elif inj.type == "price_jump":
-            # shift from t0 to the end of this recording segment
+            # shift by whole ticks from t0 to the end of this recording segment
             end = t0 + 1
             while end < len(out) and rsr[end] == rsr[end - 1] + 1:
                 end += 1
-            out.loc[out.index[t0:end], "midpoint"] *= np.exp(inj.sign * inj.magnitude)
+            k = jump_ticks(out["midpoint"].iat[t0], inj.sign, inj.magnitude, tick)
+            shift_prices(out, out.index[t0:end], k * tick)
     return out
 
 

@@ -13,6 +13,7 @@ import pytest
 
 from src.evaluate import harness as H
 from src.evaluate.detectors import BOCPD, DETECTORS, LADDER_DROP, RollingRobustZ
+from src.evaluate.run import changed_rows, rescore_changed
 from src.features.build import compute_features
 from tests.test_features import TICK, synthetic_raw
 
@@ -364,3 +365,39 @@ def test_score_last_equals_the_full_score_for_block_detectors():
         for k in (400, 437, 480, 659, 999):
             last = det.score_last(data.iloc[:k + 1])
             assert (np.isnan(last) and np.isnan(full[k])) or last == full[k], (type(det).__name__, k)
+
+
+# ---------------------------------------------------------------- incremental rescoring
+
+def test_changed_rows_ignores_rounding_noise_but_not_real_changes():
+    rng = np.random.default_rng(4)
+    a = rng.normal(size=(50, 3)) * [1.0, 1e6, 1e-3]
+    a[5, 0], a[6, 1] = np.nan, -np.inf
+    b = a.copy()
+    b[10] += 1e-12 * np.nanmax(np.where(np.isfinite(a), np.abs(a), np.nan), axis=0)   # noise, far below 1e-9
+    b[11, 2] = 0.0 if a[11, 2] != 0 else 1.0         # a real change on the smallest-scale column
+    b[12, 1] += 1e-6 * 1e6                           # small, but well above 1e-9 of the column max
+    b[5, 0] = 0.0                                    # NaN -> value
+    b[20, 0] = np.nan                                # value -> NaN
+    b[6, 1] = 1.0                                    # inf -> value; inf never sets the scale
+    assert changed_rows(a, b).tolist() == [5, 6, 11, 12, 20]
+    assert changed_rows(a, a.copy()).size == 0
+
+
+@pytest.mark.parametrize("kind", ["robust_z", "bocpd"])
+def test_rescore_changed_equals_full_rescoring(kind):
+    rng = np.random.default_rng(5)
+    if kind == "robust_z":
+        df = long_feats()
+        det = fitted(df)
+    else:
+        df = one_feature(rng.normal(size=1_000), rng.random(1_000) > 0.1)
+        det = fitted_bocpd(df)
+    base = det.score(df)
+    inj = df.copy()
+    inj.loc[[300, 301, 700], "f_a"] += 5.0                                   # a real change
+    inj.loc[50:, "f_a"] += inj["f_a"].abs().max() * 1e-12                    # rounding-noise-sized drift
+    got = rescore_changed(det, base, df, inj)
+    np.testing.assert_array_equal(got[:300], base[:300])                     # noise alone: nothing rescored
+    assert np.allclose(got, det.score(inj), rtol=1e-9, equal_nan=True)      # equal up to the ignored noise
+    assert not np.allclose(got, base, equal_nan=True)                       # the real change got through
