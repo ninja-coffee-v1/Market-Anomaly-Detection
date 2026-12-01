@@ -1,20 +1,20 @@
-"""Download the raw limit-order-book datasets from Kaggle.
+"""Downloads the raw limit-order-book datasets from Kaggle.
 
 Usage
 -----
-    python data/download_kaggle.py --list      # show files + sizes, download nothing
-    python data/download_kaggle.py             # download (skips if already present)
-    python data/download_kaggle.py --force     # re-download from scratch
+    python data/download_kaggle.py --list      # shows the files and sizes, downloads nothing
+    python data/download_kaggle.py             # downloads (skipped if already present)
+    python data/download_kaggle.py --force     # downloads again from scratch
 
 What it does, step by step
 --------------------------
-1. Authenticates with the Kaggle API using your token: either the file
-   ~/.kaggle/access_token or the KAGGLE_API_TOKEN environment variable
+1. Authenticates with the Kaggle API using your token, which is either the file
+   ~/.kaggle/access_token or the KAGGLE_API_TOKEN environment variable.
 2. Downloads the dataset archive into data/raw/<name>/ and unzips it.
-3. Writes data/raw/<name>/MANIFEST.json recording every file's size and
-   SHA-256 hash plus when it was fetched. This lets you prove later that
-   your results came from exactly these bytes, and spot it if Kaggle
-   silently publishes a new version of the dataset.
+3. Writes data/raw/<name>/MANIFEST.json, recording every file's size and
+   SHA-256 hash and when it was fetched. This makes it possible to show later
+   that the results came from exactly these bytes, and to notice if Kaggle
+   quietly publishes a new version of the dataset.
 
 Raw data is never committed to git (see .gitignore).
 """
@@ -26,8 +26,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-# The datasets this project uses. Key = local folder name, value = Kaggle slug
-# (the "owner/dataset-name" part of the dataset's URL).
+# The datasets this project uses. Each key is the local folder name, and each
+# value is the Kaggle slug (the "owner/dataset-name" part of the dataset's URL).
 DATASETS = {
     "coinbase_lob": "martinsn/high-frequency-crypto-limit-order-book-data",
 }
@@ -36,7 +36,7 @@ RAW_DIR = Path(__file__).resolve().parent / "raw"
 
 
 def sha256_of(path: Path, chunk_size: int = 1 << 20) -> str:
-    """Hash a file in 1 MB chunks so multi-GB CSVs don't have to fit in RAM."""
+    """Hash a file in 1 MB chunks, so that multi-GB CSVs do not have to fit in memory."""
     h = hashlib.sha256()
     with path.open("rb") as f:
         while chunk := f.read(chunk_size):
@@ -49,7 +49,7 @@ def bytes_size(n: int) -> str:
         if n < 1024:
             return f"{n:.1f} {unit}"
         n /= 1024
-    return f"{n:.1f} TB" #Probably won't happen, but just in case
+    return f"{n:.1f} TB"   # Unlikely to be needed, but included for completeness.
 
 
 def get_api():
@@ -61,7 +61,7 @@ def get_api():
     api = KaggleApi()
     try:
         api.authenticate()
-    except Exception as e:  # the library raises a bare OSError/ValueError
+    except Exception as e:  # The library raises a bare OSError or ValueError.
         sys.exit(
             f"Kaggle authentication failed ({e})"
         )
@@ -83,7 +83,7 @@ def download(api, name: str, slug: str, force: bool) -> None:
     dest = RAW_DIR / name
     manifest_path = dest / "MANIFEST.json"
 
-    # Idempotent: a finished download leaves a manifest, so re-running is a no-op.
+    # A finished download leaves a manifest, so running this again does nothing.
     if manifest_path.exists() and not force:
         print(f"[skip] {name}: already downloaded (use --force to refetch)")
         return
@@ -107,7 +107,7 @@ def download(api, name: str, slug: str, force: bool) -> None:
             for p in files
         ],
     }
-    # Written last, so its presence means the download fully completed.
+    # This is written last, so its presence means the download completed fully.
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
     total = sum(f["bytes"] for f in manifest["files"])

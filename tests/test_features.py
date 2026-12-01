@@ -1,9 +1,9 @@
 """Lookahead and window-rule tests for src/features/build.py.
 
-Run from the repo root:  python -m pytest
+Run from the repo root with:  python -m pytest
 
-Uses a small synthetic order book (no downloaded data needed), with a
-recording gap at GAP_ROW, restart warm-ups, and a stall of repeated rows.
+These use a small synthetic order book, so no downloaded data is needed. It has
+a recording gap at GAP_ROW, restart warm-ups and a stall of repeated rows.
 """
 
 import numpy as np
@@ -14,8 +14,8 @@ from src.features.build import N_LEVELS, compute_features
 from src.ingest.load import WARMUP_ROWS
 
 N_ROWS = 400
-GAP_ROW = 200                 # first row after a recording gap
-STALL = range(150, 160)       # rows that repeat row 149 exactly
+GAP_ROW = 200                 # The first row after a recording gap.
+STALL = range(150, 160)       # Rows that repeat row 149 exactly.
 TICK = 0.01
 
 
@@ -79,7 +79,7 @@ def test_labels_do_not_use_past_rows():
     raw = synthetic_raw()
     t = 300
     changed = raw.copy()
-    changed.loc[: t - 1, "midpoint"] *= 1.5   # change everything before t
+    changed.loc[: t - 1, "midpoint"] *= 1.5   # Change everything before t.
     labels = [c for c in compute_features(raw, TICK).columns if c.startswith("y_")]
     assert_same(compute_features(raw, TICK).iloc[t:], compute_features(changed, TICK).iloc[t:], labels)
 
@@ -98,7 +98,7 @@ def test_labels_never_reach_across_a_gap():
     for h in (10, 30, 60):
         before_gap = out.iloc[GAP_ROW - h: GAP_ROW]
         assert before_gap[f"y_rv_fwd_{h}"].isna().all()
-        # ...but defined for the last row whose window ends before the gap
+        # The label is still defined for the last row whose window ends before the gap.
         assert not np.isnan(out[f"y_rv_fwd_{h}"].iloc[GAP_ROW - h - 1])
 
 
@@ -114,10 +114,10 @@ def test_stall_copies_contribute_no_flow():
     stall = out["src_row"].isin(STALL)
     assert (out.loc[stall, "f_trade_usd"] == 0).all()
     assert (out.loc[stall, "f_cancel_usd"] == 0).all()
-    assert (out.loc[stall, "f_ret_1s"] == 0).all()     # book state carried forward
+    assert (out.loc[stall, "f_ret_1s"] == 0).all()     # The book state is carried forward.
     assert (out.loc[stall, "f_ofi_l0"] == 0).all()
-    # A 10 s window mixing real rows (146-149) and stall copies (150-155): the
-    # real snapshot before the stall (row 149) is counted once, not 7 times.
+    # A 10 s window mixing real rows (146-149) and stall copies (150-155) should
+    # count the real snapshot before the stall (row 149) once, not 7 times.
     t = STALL.start + 5
     expected = (raw["buys"] + raw["sells"]).iloc[t - 9: STALL.start].sum()
     assert out["f_trade_usd_10"].iloc[t] == pytest.approx(expected)
@@ -131,14 +131,14 @@ def test_excluded_rows_are_not_score_points():
 
 
 def test_features_of_a_slice_match_the_full_table():
-    """A slice taken from the middle (its index doesn't start at 0) must give the
-    same features once its rows have full history. The evaluation's speed test
-    rebuilds features this way; label-aligned pandas assignment once filled
-    every rolling feature with NaN here."""
+    """A slice taken from the middle, whose index does not start at 0, must give
+    the same features once its rows have a full history. The evaluation's speed
+    test rebuilds features this way, and label-aligned pandas assignment once
+    filled every rolling feature with NaN here."""
     raw = synthetic_raw()
     full = compute_features(raw, TICK)
-    part = compute_features(raw.iloc[230:], TICK)      # inside the segment after the gap
-    rows = slice(330 - 230, None)                       # >= 60 rows of history inside the slice
+    part = compute_features(raw.iloc[230:], TICK)      # Inside the segment after the gap.
+    rows = slice(330 - 230, None)                       # At least 60 rows of history inside the slice.
     cols = feature_cols(full)
     assert part.iloc[rows][cols].notna().any().all()
     assert_same(full.iloc[330:], part.iloc[rows], cols)

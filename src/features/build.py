@@ -1,23 +1,23 @@
-"""Build per-second features and forward-looking labels for one coin.
+"""Builds the per-second features and forward-looking labels for one coin.
 
-Usage (from the repo root):
+Usage, from the repo root:
     python -m src.features.build --symbol BTC
 
-Writes data/processed/features/{SYMBOL}.parquet with one row per snapshot:
+This writes data/processed/features/{SYMBOL}.parquet, with one row per snapshot:
 
-  f_*   features: use only rows at or before t
-  y_*   labels:   use only rows after t (never model inputs)
-  other bookkeeping: time, split, flags, validity
+  f_*    features, which only use rows at or before t.
+  y_*    labels, which only use rows after t and are never model inputs.
+  other  bookkeeping: the time, split, flags and validity.
 
-Rules (docs/DESIGN.md, "No lookahead"):
+The rules below come from docs/DESIGN.md ("No lookahead"):
   * A trailing window never reaches across a recording gap or into a restart
-    warm-up: the feature is NaN instead.
-  * Stall copies (`repeated` rows) are neutralised: their copied flows are set
-    to zero and their book state (already a copy of the last real snapshot) is
-    kept. Window totals stay correct because the catch-up row after a stall
-    carries the stall's real trades.
-  * Excluded rows (`exclude`) are kept so windows stay contiguous, but must not
-    be scored or evaluated: use `score_point`.
+    warm-up. The feature is NaN instead.
+  * Stall copies (`repeated` rows) are neutralised. Their copied flows are set
+    to zero, and their book state, which is already a copy of the last real
+    snapshot, is kept. Window totals stay correct because the catch-up row
+    after a stall carries the stall's real trades.
+  * Excluded rows (`exclude`) are kept so that windows stay contiguous, but
+    they must not be scored or evaluated, which is what `score_point` is for.
 """
 
 import argparse
@@ -35,9 +35,9 @@ OUT_DIR = ROOT / "data" / "processed" / "features"
 
 TICK = {"BTC": 0.01, "ETH": 0.01, "ADA": 0.0001}
 N_LEVELS = 15
-WINDOWS = (10, 30, 60)    # trailing feature windows, in rows (seconds)
-HORIZONS = (10, 30, 60)   # forward label horizons; 30 s is the main one
-# [start, end) in UTC, from docs/DESIGN.md
+WINDOWS = (10, 30, 60)    # Trailing feature windows, in rows (seconds).
+HORIZONS = (10, 30, 60)   # Forward label horizons, of which 30 s is the main one.
+# Each split is [start, end) in UTC, as set in docs/DESIGN.md.
 SPLITS = (
     ("train", "2021-04-07", "2021-04-14"),
     ("validation", "2021-04-14", "2021-04-16"),
@@ -47,7 +47,7 @@ FLOW_COLS = ["buys", "sells", "limit_usd", "cancel_usd"]
 
 
 def load_raw(con: duckdb.DuckDBPyConnection, symbol: str) -> pd.DataFrame:
-    """One coin's rows in recording order, with per-level book columns."""
+    """Return one coin's rows in recording order, with the per-level book columns."""
     levels = range(N_LEVELS)
     book_cols = ", ".join(
         f"{side}_{kind}_{k}" for side in ("bids", "asks") for kind in ("distance", "notional") for k in levels
@@ -66,7 +66,8 @@ def load_raw(con: duckdb.DuckDBPyConnection, symbol: str) -> pd.DataFrame:
 
 
 def _level_arrays(raw: pd.DataFrame, side: str, tick: float):
-    """Prices (in ticks), USD notionals and coin quantities, each (n_rows, 15)."""
+    """Return the prices (in ticks), USD notionals and coin quantities, each with
+    shape (n_rows, 15)."""
     mid = raw["midpoint"].to_numpy()[:, None]
     dist = raw[[f"{side}_distance_{k}" for k in range(N_LEVELS)]].to_numpy()
     notional = raw[[f"{side}_notional_{k}" for k in range(N_LEVELS)]].to_numpy()
@@ -75,10 +76,12 @@ def _level_arrays(raw: pd.DataFrame, side: str, tick: float):
 
 
 def _ofi(px: np.ndarray, qty: np.ndarray, side: str) -> np.ndarray:
-    """Order-flow imbalance per level (Cont, Kukanov & Stoikov 2014), in coins.
+    """Return the order-flow imbalance per level (Cont, Kukanov & Stoikov 2014),
+    in coins.
 
-    Bid side: +q_t if the bid price rose or held, -q_{t-1} if it fell or held.
-    Ask side is the mirror image. Positive = net buying pressure.
+    On the bid side, the contribution is +q_t if the bid price rose or held, and
+    -q_{t-1} if it fell or held. The ask side is the mirror image. A positive
+    value means net buying pressure.
     """
     p_prev, q_prev = np.roll(px, 1, axis=0), np.roll(qty, 1, axis=0)
     if side == "bids":
@@ -90,7 +93,8 @@ def _ofi(px: np.ndarray, qty: np.ndarray, side: str) -> np.ndarray:
 
 
 def _first_nonempty(px: np.ndarray, notional: np.ndarray) -> np.ndarray:
-    """Price (ticks) of the first level with orders resting; NaN if none."""
+    """Return the price, in ticks, of the first level with orders resting on it,
+    or NaN if there is none."""
     has = notional > 0
     idx = has.argmax(axis=1)
     out = px[np.arange(len(px)), idx].astype(float)
@@ -99,11 +103,12 @@ def _first_nonempty(px: np.ndarray, notional: np.ndarray) -> np.ndarray:
 
 
 def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
-    """Features and labels from raw rows of ONE coin, in recording order."""
-    raw = raw.reset_index(drop=True)   # positional: rolling Series below are 0-indexed
-    raw.loc[raw["repeated"], FLOW_COLS] = 0.0   # neutralise stall copies
+    """Return the features and labels for the raw rows of a single coin, which
+    must be in recording order."""
+    raw = raw.reset_index(drop=True)   # Positional, as the rolling Series below are 0-indexed.
+    raw.loc[raw["repeated"], FLOW_COLS] = 0.0   # Neutralise the stall copies.
     rsr = raw["rows_since_restart"].to_numpy()
-    seg_start = rsr == 0                        # first row after a gap: no previous row
+    seg_start = rsr == 0                        # The first row after a gap has no previous row.
 
     out = pd.DataFrame({
         "src_row": raw["src_row"], "system_time": raw["system_time"],
@@ -116,11 +121,11 @@ def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
     for name, start, end in SPLITS:
         out.loc[(t >= pd.Timestamp(start, tz="UTC")) & (t < pd.Timestamp(end, tz="UTC")), "split"] = name
 
-    # ---- point features (state at t, or change from t-1 to t) ----
+    # ---- Point features: the state at t, or the change from t-1 to t. ----
     bid_px, bid_usd, bid_q = _level_arrays(raw, "bids", tick)
     ask_px, ask_usd, ask_q = _level_arrays(raw, "asks", tick)
     mid = raw["midpoint"].to_numpy()
-    out["mid"] = mid    # bookkeeping (price level is non-stationary, not a feature)
+    out["mid"] = mid    # Bookkeeping only, as the price level is non-stationary and so not a feature.
 
     log_mid = np.log(mid)
     ret = np.diff(log_mid, prepend=np.nan)
@@ -135,9 +140,9 @@ def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
         out[f"f_depth_{name}_usd"] = b + a
         out[f"f_imbalance_{name}"] = np.divide(b - a, b + a, out=np.full_like(b, np.nan), where=(b + a) > 0)
 
-    ofi = _ofi(bid_px, bid_q, "bids") + _ofi(ask_px, ask_q, "asks")   # coins, per level
+    ofi = _ofi(bid_px, bid_q, "bids") + _ofi(ask_px, ask_q, "asks")   # In coins, per level.
     ofi[seg_start] = np.nan
-    out["f_ofi_l0"] = ofi[:, 0] * mid           # in USD, comparable across coins
+    out["f_ofi_l0"] = ofi[:, 0] * mid           # In USD, so that it is comparable across coins.
     out["f_ofi_l5"] = ofi[:, :5].sum(axis=1) * mid
 
     buys, sells = raw["buys"].to_numpy(), raw["sells"].to_numpy()
@@ -145,7 +150,7 @@ def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
     out["f_cancel_usd"] = raw["cancel_usd"].to_numpy()
     out["f_limit_usd"] = raw["limit_usd"].to_numpy()
 
-    # ---- trailing-window features ----
+    # ---- Trailing-window features. ----
     def roll(x, w):
         return pd.Series(x).rolling(w, min_periods=w)
 
@@ -161,15 +166,15 @@ def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
     out["f_cancel_usd_10"] = roll(out["f_cancel_usd"], 10).sum()
     out["f_limit_usd_10"] = roll(out["f_limit_usd"], 10).sum()
     tr = roll(buys + sells, 60)
-    out["f_fano_trades_60"] = tr.var() / tr.mean().where(tr.mean() > 0)   # burstiness
+    out["f_fano_trades_60"] = tr.var() / tr.mean().where(tr.mean() > 0)   # A measure of burstiness.
     depth5_b, depth5_a = bid_usd[:, :5].sum(axis=1), ask_usd[:, :5].sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         out["f_depth5_bid_chg_10"] = np.log(depth5_b / np.roll(depth5_b, 10))
         out["f_depth5_ask_chg_10"] = np.log(depth5_a / np.roll(depth5_a, 10))
-    out["stale_rows_60"] = roll(raw["repeated"].astype(float), 60).sum()   # diagnostic, not a feature
+    out["stale_rows_60"] = roll(raw["repeated"].astype(float), 60).sum()   # A diagnostic, not a feature.
 
-    # A trailing window of w rows ending at t is valid only if all w rows (and the
-    # row before the first, for differenced features) are past the warm-up.
+    # A trailing window of w rows ending at t is only valid if all w rows (and,
+    # for differenced features, the row before the first) are past the warm-up.
     lookback = {c: int(c.rsplit("_", 1)[1]) for c in out.columns
                 if c.startswith("f_") and c.rsplit("_", 1)[1].isdigit() and c != "f_ret_1s"}
     lookback.update({"f_depth5_bid_chg_10": 11, "f_depth5_ask_chg_10": 11, "stale_rows_60": 60})
@@ -178,11 +183,11 @@ def compute_features(raw: pd.DataFrame, tick: float) -> pd.DataFrame:
     point_cols = [c for c in out.columns if c.startswith("f_") and c not in lookback]
     out.loc[rsr < WARMUP_ROWS, point_cols] = np.nan
 
-    # ---- forward labels over (t, t+h] ----
+    # ---- Forward labels over (t, t + h]. ----
     r2_cum = np.nancumsum(np.nan_to_num(ret) ** 2)
     rsr_s = pd.Series(rsr)
     for h in HORIZONS:
-        same_segment = (rsr_s.shift(-h) == rsr_s + h).to_numpy()   # no gap inside (t, t+h]
+        same_segment = (rsr_s.shift(-h) == rsr_s + h).to_numpy()   # No gap inside (t, t + h].
         rv = np.sqrt(np.clip(pd.Series(r2_cum).shift(-h).to_numpy() - r2_cum, 0, None))
         move = pd.Series(log_mid).shift(-h).to_numpy() - log_mid
         out[f"y_rv_fwd_{h}"] = np.where(same_segment, rv, np.nan)

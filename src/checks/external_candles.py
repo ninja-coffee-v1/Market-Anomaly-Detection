@@ -1,19 +1,19 @@
-"""Compare the order-book data with Coinbase's official 1-minute candles.
+"""Compares the order-book data with Coinbase's official 1-minute candles.
 
-Usage (from the repo root; needs `python data/download_coinbase_candles.py` first):
+Usage, from the repo root, after `python data/download_coinbase_candles.py`:
     python -m src.checks.external_candles
 
-The candles are built by Coinbase from its own trade records, independently
-of the recorder that produced the order-book dataset. Checks per coin:
+Coinbase builds the candles from its own trade records, independently of the
+recorder that produced the order-book dataset. The checks for each coin are:
 
-  clock    Shift our timestamps by -90..+90 s and find the shift where our
-           per-minute traded volume best correlates with Coinbase's. A
-           timezone or clock error would show up as a large best shift.
-  price    Median |our last mid of each minute - Coinbase close|, in bp.
-  volume   Our total buys + sells vs Coinbase volume x price, with the rows
-           that `lob_view` flags as `repeated` (recorder stall copies, which
-           double-count trades) removed. This tests the exact exclusion that
-           training and evaluation use.
+  clock    Our timestamps are shifted by -90 to +90 s to find the shift at
+           which our per-minute traded volume best correlates with Coinbase's.
+           A timezone or clock error would show up as a large best shift.
+  price    The median |our last mid of each minute - Coinbase close|, in bp.
+  volume   Our total buys + sells against Coinbase volume x price, with the
+           rows that `lob_view` flags as `repeated` removed (recorder stall
+           copies, which double-count trades). This tests the exact exclusion
+           that training and evaluation use.
 """
 
 import sys
@@ -25,9 +25,9 @@ from src.ingest.load import lob_view
 
 CANDLES = (Path(__file__).resolve().parents[2] / "data" / "raw" / "coinbase_candles" / "*_1min.csv").as_posix()
 SHIFTS = list(range(-90, 91, 15)) + list(range(-5, 6))
-MAX_CLOCK_SHIFT_S = 5      # best-matching shift must be within this
-MAX_PRICE_DIFF_BP = 5      # median |mid - close| must be below this
-MAX_VOLUME_DIFF = 0.02     # de-duplicated total volume within 2% of Coinbase
+MAX_CLOCK_SHIFT_S = 5      # The best-matching shift must be within this.
+MAX_PRICE_DIFF_BP = 5      # The median |mid - close| must be below this.
+MAX_VOLUME_DIFF = 0.02     # The de-duplicated total volume must be within 2% of Coinbase's.
 
 
 def prepare(con: duckdb.DuckDBPyConnection) -> None:

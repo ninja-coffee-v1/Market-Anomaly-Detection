@@ -1,63 +1,68 @@
-"""Synthetic anomaly injection into the RAW order-book rows (docs/DESIGN.md).
+"""Synthetic anomaly injection into the raw order-book rows (docs/DESIGN.md).
 
-Usage (from the repo root, after building features and natural labels):
+Usage, from the repo root, once the features and natural labels have been built:
     python -m src.labels.inject --symbol BTC --replicates 10
 
-Anomalies are injected into raw rows (book and flow columns) and the features
-are then recomputed by the normal feature code (src.features.build), so an
-injected anomaly reaches a detector exactly the way real data does.
+Anomalies are injected into the raw rows (the book and flow columns), and the
+features are then recomputed by the normal feature code (src.features.build).
+This means an injected anomaly reaches a detector in exactly the same way as
+real data does.
 
-Types (each on one randomly chosen side unless stated):
+There are four types, each applied to one randomly chosen side unless stated:
   depth_withdrawal    levels 1-5 of one side lose a fraction of their depth for
-                      10 s, then it returns (spoofing-style pull)
-  trade_burst         extra aggressive volume on one side for 5 s
-  liquidity_collapse  the best level on BOTH sides loses a fraction of its
-                      depth for 5 s, then it returns
-  price_jump          the mid-price and every level price shift by the same whole
-                      number of ticks (closest to the target log return at t0),
-                      permanently from t0 onwards, within the recording segment;
-                      levels keep their coin quantities
+                      10 s, after which it returns (a spoofing-style pull).
+  trade_burst         extra aggressive volume on one side for 5 s.
+  liquidity_collapse  the best level on both sides loses a fraction of its
+                      depth for 5 s, after which it returns.
+  price_jump          the mid-price and every level price shift by the same
+                      whole number of ticks (the closest to the target log
+                      return at t0), permanently from t0 to the end of the
+                      recording segment. Levels keep their coin quantities.
 
-Strengths are calibrated on the TRAINING split, against the natural quantity
-each type most resembles, at its p99 / p99.9 / p99.99 ("subtle" / "medium" /
-"strong"); "extreme" doubles the strong magnitude (on a log scale for ratios).
-For scale: the alert budget of 10 per day corresponds to the top ~0.01% of
-seconds, i.e. roughly "strong" rarity.
+Strengths are calibrated on the training split, against the natural quantity
+each type most resembles, at its 99th, 99.9th and 99.99th percentiles
+("subtle", "medium" and "strong"). "Extreme" doubles the strong magnitude (on a
+log scale for ratios). For scale, the alert budget of 10 per day corresponds to
+roughly the top 0.01% of seconds, which is about "strong" rarity.
 
-  depth types   how thin the book gets relative to its own recent normal:
-                depth / median depth over the previous DEPTH_LOOKBACK rows.
-                (Raw depth changes are useless here: BTC's book naturally loses
-                97%+ of its top-5 depth in 1% of 10 s windows, whenever a large
-                order arrives and leaves.) At each site the injection removes
-                whatever fraction brings the book down to the target ratio.
-  trade_burst   USD traded per second
-  price_jump    |1 s log return|
+  depth types   how thin the book gets relative to its own recent normal, that
+                is depth / the median depth over the previous DEPTH_LOOKBACK
+                rows. Raw depth changes are of no use here, because BTC's book
+                naturally loses 97% or more of its top-5 depth in 1% of 10 s
+                windows, whenever a large order arrives and leaves. At each
+                site, the injection removes whatever fraction brings the book
+                down to the target ratio.
+  trade_burst   USD traded per second.
+  price_jump    the absolute 1 s log return.
 
-Sites are drawn only from artefact-free stretches: no excluded row inside the
-injection window or the row after it, the window and the following 60 s within
-one recording segment, and trailing 60 s features available. Sites are NOT
-chosen by volatility, so anomalies land in calm and busy periods alike.
-Sites are at least MIN_SPACING_S apart within a replicate.
+Sites are only drawn from artefact-free stretches. There must be no excluded
+row inside the injection window or in the row after it, the window and the
+following 60 s must lie within one recording segment, and the trailing 60 s
+features must be available. Sites are deliberately not chosen by volatility, so
+anomalies land in calm and busy periods alike. Within a replicate, sites are at
+least MIN_SPACING_S apart.
 
-Writes, under data/processed/labels/:
-  {SYMBOL}_strengths.json   calibrated magnitude for each type and strength
-  {SYMBOL}_injections.parquet  one row per injected anomaly (all replicates)
+The following are written under data/processed/labels/:
+  {SYMBOL}_strengths.json      the calibrated magnitude for each type and strength.
+  {SYMBOL}_injections.parquet  one row per injected anomaly, across all replicates.
 
 Sensitivity sweeps (--factors)
     python -m src.labels.inject --symbol BTC --factors 0.25 0.5 1 2 4
 
   Instead of the named strengths, every planned injection is repeated once per
-  factor, scaled relative to the pre-registered MEDIUM strength: sizes (trade
-  USD, price jump) are multiplied by the factor; depth targets are raised to
-  the power of the factor, i.e. scaled on a log scale (factor 2 = as much
-  thinner again). Factor 1 equals medium exactly.
+  factor, scaled relative to the pre-registered medium strength. Sizes (trade
+  USD and price jumps) are multiplied by the factor, while depth targets are
+  raised to the power of the factor, which scales them on a log scale (so
+  factor 2 makes the book as much thinner again). Factor 1 equals medium
+  exactly.
 
-  The sites, types, sides and jump directions are the SAME as the standard
-  plan (same seed), so recall at different factors is a paired comparison:
-  only the size of each anomaly changes. Written to a separate file,
-  {SYMBOL}_injections_factors.parquet, with a `factor` column; the
-  pre-registered plan is never overwritten. Use sweeps on validation; S1 stays
-  defined by the medium strength (docs/DESIGN.md).
+  The sites, types, sides and jump directions are the same as in the standard
+  plan (the seed is the same), so recall at different factors is a paired
+  comparison in which only the size of each anomaly changes. The sweep is
+  written to a separate file, {SYMBOL}_injections_factors.parquet, with a
+  `factor` column, so the pre-registered plan is never overwritten. Sweeps are
+  intended for validation, and S1 stays defined by the medium strength
+  (docs/DESIGN.md).
 """
 
 import argparse
@@ -79,12 +84,12 @@ TYPES = ("depth_withdrawal", "trade_burst", "liquidity_collapse", "price_jump")
 STRENGTHS = ("subtle", "medium", "strong", "extreme")
 QUANTILES = {"subtle": 0.99, "medium": 0.999, "strong": 0.9999}
 DURATION = {"depth_withdrawal": 10, "trade_burst": 5, "liquidity_collapse": 5, "price_jump": 1}
-PER_DAY = 8              # injections per day per replicate (sparse, like real anomalies)
-MIN_SPACING_S = 900      # at least 15 minutes between injections in a replicate
-POST_WINDOW = 60         # rows after the window that must stay in the same segment
-DEPTH_LOOKBACK = 600     # rows of history defining the book's "normal" depth
-MAX_FRACTION = 1.0       # "extreme" may empty the levels entirely (a real book state)
-SPLIT_SEED = {"validation": 1, "test": 2}   # fixed: Python's hash() changes every run
+PER_DAY = 8              # Injections per day per replicate, kept sparse like real anomalies.
+MIN_SPACING_S = 900      # At least 15 minutes between injections within a replicate.
+POST_WINDOW = 60         # Rows after the window that must stay in the same segment.
+DEPTH_LOOKBACK = 600     # Rows of history that define the book's "normal" depth.
+MAX_FRACTION = 1.0       # "Extreme" may empty the levels entirely, which is a real book state.
+SPLIT_SEED = {"validation": 1, "test": 2}   # Fixed here, as Python's hash() changes on every run.
 
 
 def _depth_cols(typ: str, side: str) -> list[str]:
@@ -96,10 +101,11 @@ def _depth_cols(typ: str, side: str) -> list[str]:
 # ---------------------------------------------------------------- calibration
 
 def calibrate(train: pd.DataFrame) -> dict[str, dict[str, float]]:
-    """Magnitude per type and strength, from natural training-split extremes.
+    """Return the magnitude for each type and strength, from natural extremes in
+    the training split.
 
-    Depth types return a target ratio (depth / recent median depth); the other
-    types return a size (USD per second, or log return).
+    Depth types return a target ratio (depth / the recent median depth), and the
+    other types return a size (USD per second, or a log return).
     """
     def relative_depth(depth: pd.Series) -> pd.Series:
         normal = depth.shift(1).rolling(DEPTH_LOOKBACK, min_periods=DEPTH_LOOKBACK // 2).median()
@@ -109,7 +115,7 @@ def calibrate(train: pd.DataFrame) -> dict[str, dict[str, float]]:
     bid5, ask5 = total5 * (1 + imb5) / 2, total5 * (1 - imb5) / 2
     pts = train["score_point"]
     natural = {
-        # (sample, tail): "low" for thinness ratios, "high" for sizes
+        # Each entry is (sample, tail), with "low" for thinness ratios and "high" for sizes.
         "depth_withdrawal": (pd.concat([relative_depth(bid5), relative_depth(ask5)]), "low"),
         "trade_burst": (train.loc[pts, "f_trade_usd"], "high"),
         "liquidity_collapse": (relative_depth(train["f_depth_l0_usd"]), "low"),
@@ -125,7 +131,8 @@ def calibrate(train: pd.DataFrame) -> dict[str, dict[str, float]]:
 
 
 def removal_fraction(raw: pd.DataFrame, pos: int, typ: str, side: str, target_ratio: float) -> float:
-    """Fraction of current depth to remove so depth = target_ratio x recent median."""
+    """Return the fraction of the current depth to remove so that the depth
+    becomes target_ratio x its recent median."""
     cols = _depth_cols(typ, side)
     depth = raw[cols].sum(axis=1).to_numpy()
     normal = np.median(depth[max(0, pos - DEPTH_LOOKBACK):pos])
@@ -137,12 +144,13 @@ def removal_fraction(raw: pd.DataFrame, pos: int, typ: str, side: str, target_ra
 # ---------------------------------------------------------------- site selection
 
 def candidate_sites(raw: pd.DataFrame, split_mask: np.ndarray, duration: int) -> np.ndarray:
-    """Positions where an injection of `duration` rows (+1 restore row) is clean."""
+    """Return the positions where an injection of `duration` rows, plus the row
+    where the book is restored, would be clean."""
     n = len(raw)
     rsr = raw["rows_since_restart"].to_numpy()
     bad = raw["exclude"].to_numpy().astype(int)
     span = duration + 1
-    # number of excluded rows in [i, i+span)
+    # The number of excluded rows in [i, i + span).
     csum = np.concatenate([[0], np.cumsum(bad)])
     idx = np.arange(n - span - POST_WINDOW)
     excluded_inside = csum[idx + span] - csum[idx]
@@ -170,7 +178,7 @@ def plan_injections(raw: pd.DataFrame, split: pd.Series, split_name: str, replic
     combos = [(t, s) for t in TYPES for s in STRENGTHS]
     plan = [combos[i % len(combos)] for i in range(n_sites)]
     rng.shuffle(plan)
-    # use the longest duration for site cleanliness so any type fits any site
+    # The longest duration is used for site cleanliness, so that any type fits any site.
     sites = draw_sites(rng, candidate_sites(raw, mask, max(DURATION.values())), n_sites,
                        raw["src_row"].to_numpy())
     rows = []
@@ -178,7 +186,7 @@ def plan_injections(raw: pd.DataFrame, split: pd.Series, split_name: str, replic
         side = str(rng.choice(["bids", "asks"])) if typ != "liquidity_collapse" else "both"
         target = strengths[typ][strength]
         if typ in ("depth_withdrawal", "liquidity_collapse"):
-            magnitude = removal_fraction(raw, pos, typ, side, target)   # fraction removed here
+            magnitude = removal_fraction(raw, pos, typ, side, target)   # The fraction removed at this site.
         else:
             magnitude = target
         rows.append({
@@ -191,13 +199,15 @@ def plan_injections(raw: pd.DataFrame, split: pd.Series, split_name: str, replic
 
 
 def factor_target(strengths: dict, typ: str, factor: float) -> float:
-    """Target for `typ` at `factor` x the medium strength (log scale for depth ratios)."""
+    """Return the target for `typ` at `factor` x the medium strength, on a log
+    scale for depth ratios."""
     medium = strengths[typ]["medium"]
     return medium ** factor if typ in ("depth_withdrawal", "liquidity_collapse") else medium * factor
 
 
 def scale_plan(raw: pd.DataFrame, plan: pd.DataFrame, strengths: dict, factors: list[float]) -> pd.DataFrame:
-    """Repeat every planned injection once per factor, keeping sites, sides and signs."""
+    """Repeat every planned injection once per factor, keeping the sites, sides
+    and signs unchanged."""
     pos_of = pd.Series(np.arange(len(raw)), index=raw["src_row"].to_numpy())
     out = []
     for f in factors:
@@ -214,16 +224,19 @@ def scale_plan(raw: pd.DataFrame, plan: pd.DataFrame, strengths: dict, factors: 
     return pd.concat(out, ignore_index=True)
 
 def jump_ticks(mid: float, sign: int, log_jump: float, tick: float) -> int:
-    """Signed whole number of ticks closest to a log jump of sign * log_jump at `mid` (at least 1)."""
+    """Return the signed whole number of ticks closest to a log jump of
+    sign * log_jump at `mid`, with a minimum of 1 tick."""
     return sign * max(1, int(round(abs(mid * np.expm1(sign * log_jump)) / tick)))
 
 
 def shift_prices(out: pd.DataFrame, rows: pd.Index, shift: float) -> None:
-    """Move the mid and every level price in `rows` by `shift` (USD, a whole number of ticks), in place.
+    """Move the mid and every level price in `rows` by `shift`, in place. The
+    shift is in USD and must be a whole number of ticks.
 
-    The book keeps its shape: each level's distance is recomputed so its price
-    moves by exactly `shift`, staying on the tick grid, and each level keeps its
-    coin quantity (USD notional scales with the price). The quoted spread is unchanged."""
+    The book keeps its shape. Each level's distance is recomputed so that its
+    price moves by exactly `shift` and stays on the tick grid, and each level
+    keeps its coin quantity, so its USD notional scales with the price. The
+    quoted spread is unchanged."""
     mid = out.loc[rows, "midpoint"].to_numpy()[:, None]
     new_mid = mid + shift
     for side in ("bids", "asks"):
@@ -237,7 +250,8 @@ def shift_prices(out: pd.DataFrame, rows: pd.Index, shift: float) -> None:
 
 
 def apply_injections(raw: pd.DataFrame, log: pd.DataFrame, tick: float) -> pd.DataFrame:
-    """Return a copy of `raw` (one coin, recording order) with `log` applied."""
+    """Return a copy of `raw` (one coin, in recording order) with the injections
+    in `log` applied."""
     out = raw.copy()
     pos_of = pd.Series(np.arange(len(out)), index=out["src_row"].to_numpy())
     rsr = out["rows_since_restart"].to_numpy()
@@ -248,13 +262,13 @@ def apply_injections(raw: pd.DataFrame, log: pd.DataFrame, tick: float) -> pd.Da
             cols = _depth_cols(inj.type, inj.side)
             removed = out.loc[out.index[rows], cols].to_numpy() * inj.magnitude
             out.loc[out.index[rows], cols] = out.loc[out.index[rows], cols].to_numpy() - removed
-            out.loc[out.index[t0], "cancel_usd"] += removed[0].sum()               # pulled
-            out.loc[out.index[t0 + inj.n_rows], "limit_usd"] += removed[-1].sum()  # returns
+            out.loc[out.index[t0], "cancel_usd"] += removed[0].sum()               # The depth is pulled.
+            out.loc[out.index[t0 + inj.n_rows], "limit_usd"] += removed[-1].sum()  # The depth returns.
         elif inj.type == "trade_burst":
-            col = "buys" if inj.side == "asks" else "sells"   # hitting the asks = buying
+            col = "buys" if inj.side == "asks" else "sells"   # Hitting the asks means buying.
             out.loc[out.index[rows], col] += inj.magnitude
         elif inj.type == "price_jump":
-            # shift by whole ticks from t0 to the end of this recording segment
+            # Shift by whole ticks from t0 to the end of this recording segment.
             end = t0 + 1
             while end < len(out) and rsr[end] == rsr[end - 1] + 1:
                 end += 1

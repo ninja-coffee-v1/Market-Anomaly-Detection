@@ -1,19 +1,19 @@
 """Natural volatility-burst labels, with thresholds fitted on the training split only.
 
-Usage (from the repo root, after `python -m src.features.build --symbol BTC`):
+Usage, from the repo root, after `python -m src.features.build --symbol BTC`:
     python -m src.labels.natural --symbol BTC
 
 A volatility burst at horizon h is a second t whose forward realised volatility
-over (t, t+h] is in the top 1% of the TRAINING split (docs/DESIGN.md). The
+over (t, t + h] is in the top 1% of the training split (docs/DESIGN.md). The
 threshold is then frozen and applied unchanged to validation and test.
 
-Writes, under data/processed/labels/:
-  {SYMBOL}_thresholds.json   thresholds per horizon, and burst rates per split
-  {SYMBOL}_natural.parquet   src_row, y_burst_{h}, burst_onset_{h}
+The following are written under data/processed/labels/:
+  {SYMBOL}_thresholds.json   the thresholds per horizon, and the burst rates per split.
+  {SYMBOL}_natural.parquet   src_row, y_burst_{h} and burst_onset_{h}.
 
-burst_onset_h marks the first second of each burst episode: a burst second
-whose previous score point was not a burst (and is in the same recording
-segment). Lead times are measured to onsets.
+burst_onset_h marks the first second of each burst episode, which is a burst
+second whose previous score point (in the same recording segment) was not a
+burst. Lead times are measured to these onsets.
 """
 
 import argparse
@@ -42,9 +42,9 @@ def label(feats: pd.DataFrame, thresholds: dict[int, float]) -> pd.DataFrame:
     rsr = feats["rows_since_restart"].to_numpy()
     for h, thr in thresholds.items():
         y = feats[f"y_rv_fwd_{h}"].to_numpy()
-        burst = pts & (y > thr)          # NaN labels compare False
+        burst = pts & (y > thr)          # NaN labels compare as False, so are never bursts.
         out[f"y_burst_{h}"] = burst
-        # Previous score point, carried over excluded rows; reset at each gap.
+        # The previous score point, carried over excluded rows and reset at each gap.
         prev = pd.Series(np.where(pts, burst, np.nan)).shift(1)
         prev[rsr == 0] = 0.0
         prev = prev.ffill().fillna(0).astype(bool).to_numpy()

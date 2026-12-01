@@ -1,23 +1,23 @@
-"""Check that every order-book snapshot is a valid book.
+"""Checks that every order-book snapshot is a valid book.
 
-Usage (from the repo root):
+Usage, from the repo root:
     python -m src.checks.book_validity
 
-Prices are rebuilt from the data as  price_k = midpoint * (1 + distance_k)
-and each snapshot is checked for:
+Prices are rebuilt from the data as price_k = midpoint * (1 + distance_k), and
+each snapshot is checked for the following:
 
-  bad values      no NaN/inf/NULL in any numeric column
-  negative flows  no negative notionals, flows, buys or sells
-  mid/spread      midpoint and spread > 0
-  signs           bid distances < 0, ask distances > 0
-  crossed         best bid < best ask
-  spread          the `spread` column equals best ask - best bid
-  order           bid prices strictly fall with level, ask prices strictly rise
-  tick grid       every level price is a whole number of ticks
-  empty levels    levels with zero resting notional (not necessarily a failure)
+  bad values      no NaN, inf or NULL in any numeric column.
+  negative flows  no negative notionals, flows, buys or sells.
+  mid/spread      the midpoint and spread are both above 0.
+  signs           bid distances are below 0 and ask distances above 0.
+  crossed         the best bid is below the best ask.
+  spread          the `spread` column equals the best ask - the best bid.
+  order           bid prices strictly fall with level, and ask prices strictly rise.
+  tick grid       every level price is a whole number of ticks.
+  empty levels    levels with zero resting notional, which is not necessarily a failure.
 
-Checks run on all rows, including restart warm-up rows: the warm-up only
-distorts the flow columns, not the book state.
+The checks run on all rows, including restart warm-up rows, because the warm-up
+only distorts the flow columns and not the book state.
 """
 
 import sys
@@ -28,12 +28,12 @@ from src.ingest.load import lob_view
 
 LEVELS = range(15)
 SIDES = ("bids", "asks")
-# Coinbase quote increments (minimum price step) for these products.
+# Coinbase's quote increments (the minimum price step) for these products.
 TICK = {"BTC": 0.01, "ETH": 0.01, "ADA": 0.0001}
-# Rebuilt prices carry floating-point error; allow 1% of a tick.
+# Rebuilt prices carry floating-point error, so 1% of a tick is allowed.
 TICK_TOL = 0.01
 
-# (column name, is a failure if non-zero)
+# Each entry is (column name, whether a non-zero count is a failure).
 CHECKS = [
     ("bad_values", True),
     ("negative_flows", True),
@@ -49,7 +49,7 @@ CHECKS = [
 
 
 def each_level(template: str, joiner: str) -> str:
-    """Repeat a SQL fragment for every side and level, e.g. '{s}_notional_{k} < 0'."""
+    """Repeat a SQL fragment for every side and level, for example '{s}_notional_{k} < 0'."""
     return joiner.join(template.format(s=s, k=k) for s in SIDES for k in LEVELS)
 
 

@@ -1,16 +1,16 @@
-"""Convert the raw 1-second order-book CSVs to Parquet, partitioned by symbol and day.
+"""Converts the raw 1-second order-book CSVs to Parquet, partitioned by symbol and day.
 
 Usage
 -----
-    python src/ingest/to_parquet.py            # convert any symbol not yet converted
-    python src/ingest/to_parquet.py --force    # rebuild everything
+    python src/ingest/to_parquet.py            # converts any symbol not yet converted
+    python src/ingest/to_parquet.py --force    # rebuilds everything
 
-Output layout (Hive-style partitions, which DuckDB/pandas/polars all understand):
+The output uses Hive-style partitions, which DuckDB, pandas and polars all understand:
 
     data/processed/lob_1s/symbol=BTC/date=2021-04-07/data_0.parquet
                                      date=2021-04-08/...
 
-Read it back with, e.g.:
+It can be read back with, for example:
 
     duckdb.sql("SELECT * FROM read_parquet('data/processed/lob_1s/**/*.parquet',
                                           hive_partitioning = true)")
@@ -32,7 +32,7 @@ SYMBOLS = ("BTC", "ETH", "ADA")
 
 
 def column_types(csv_path: Path) -> dict[str, str]:
-    #Declare every column's type explicitly
+    # Every column's type is declared explicitly, so DuckDB does not have to guess from a sample.
     with csv_path.open() as f:
         header = f.readline().rstrip("\n").split(",")
     if header[:2] != ["", "system_time"]:
@@ -43,7 +43,7 @@ def column_types(csv_path: Path) -> dict[str, str]:
 
 
 def check_raw_file(csv_path: Path) -> None:
-    """Refuse to convert a file that doesn't match the download manifest."""
+    """Refuse to convert a file that does not match the download manifest."""
     manifest_path = RAW_DIR / "MANIFEST.json"
     if not manifest_path.exists():
         sys.exit("No MANIFEST.json: run `python data/download_kaggle.py` first.")
@@ -61,7 +61,8 @@ def convert(con: duckdb.DuckDBPyConnection, symbol: str, force: bool) -> None:
         return
     check_raw_file(csv_path)
 
-    # Write to a temporary folder, then move into place only once complete, so that errors don't leave a half-finished Parquet directory.
+    # Write to a temporary folder and only move it into place once complete, so that an error
+    # cannot leave a half-finished Parquet directory behind.
     tmp_dir = OUT_DIR / f"_tmp_{symbol}"
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -91,8 +92,8 @@ def convert(con: duckdb.DuckDBPyConnection, symbol: str, force: bool) -> None:
     tmp_dir.rmdir()
     elapsed = time.perf_counter() - t0
 
-    # Verify: every CSV row made it into Parquet, and each file is in CSV order
-    # (src_row strictly increasing in the order rows are stored).
+    # Check that every CSV row made it into Parquet, and that each file is in CSV
+    # order (src_row strictly increasing in the order the rows are stored).
     pq_rows, days, t_min, t_max, out_of_order = con.execute(
         f"""
         WITH t AS (
@@ -127,10 +128,10 @@ def main() -> None:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
-    # All timestamps are UTC
+    # All timestamps are in UTC.
     con.execute("SET TimeZone = 'UTC'")
-    # Originally was set to use more than one thread, but that caused out-of-order rows in the Parquet files.
-    # Set it to 1 thread to preserve order.
+    # This originally used more than one thread, but that caused out-of-order rows
+    # in the Parquet files, so a single thread is used to preserve the order.
     con.execute("SET threads = 1")
     for symbol in SYMBOLS:
         convert(con, symbol, args.force)

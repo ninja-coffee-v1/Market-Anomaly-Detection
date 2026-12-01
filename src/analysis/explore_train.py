@@ -1,25 +1,26 @@
-"""Exploratory statistics on the TRAINING split only (docs/DESIGN.md).
+"""Exploratory statistics on the training split only (docs/DESIGN.md).
 
-Usage (from the repo root, after `python -m src.features.build --symbol BTC`):
+Usage, from the repo root, after `python -m src.features.build --symbol BTC`:
     python -m src.analysis.explore_train --symbol BTC
 
-Prints a summary and writes figures to reports/figures/. Sections:
+This prints a summary and writes figures to reports/figures/. The sections are:
 
-  1. Returns: fat tails and how often the price does not move.
-  2. Cont, Kukanov & Stoikov (2014) replication: over non-overlapping 10 s
-     intervals, regress the mid-price change (ticks) on OFI (coins), one
-     regression per 30-minute window. Their result: high R^2, and a slope
-     inversely proportional to depth (beta ~ c / depth^lambda, lambda ~ 1).
-     This is contemporaneous, a check that the features are right, not a
-     prediction.
-  3. Volatility persistence: autocorrelation of 30 s realised volatility.
-     This is the baseline any anomaly signal has to beat.
-  4. Time-of-day pattern in volatility, and the minutes after 4-hour marks.
-  5. Which features carry information about forward 30 s volatility BEYOND
-     recent volatility: partial rank correlation controlling for f_rv_30 and
-     f_rv_60, with 1-hour block-bootstrap 95% intervals.
-  6. Direction: does OFI or trade imbalance predict the next 30 s return?
-  7. Preview of the volatility-burst threshold (top 1% of y_rv_fwd_30).
+  1. Returns, covering the fat tails and how often the price does not move.
+  2. A replication of Cont, Kukanov & Stoikov (2014). Over non-overlapping 10 s
+     intervals, the mid-price change (in ticks) is regressed on OFI (in coins),
+     with one regression per 30-minute window. Their result was a high R^2 and
+     a slope inversely proportional to depth (beta ~ c / depth^lambda, with
+     lambda ~ 1). This is contemporaneous, so it checks that the features are
+     right rather than making a prediction.
+  3. Volatility persistence, as the autocorrelation of 30 s realised
+     volatility. This is the baseline that any anomaly signal has to beat.
+  4. The time-of-day pattern in volatility, and the minutes after 4-hour marks.
+  5. Which features carry information about forward 30 s volatility beyond
+     recent volatility, measured as the partial rank correlation controlling
+     for f_rv_30 and f_rv_60, with 1-hour block-bootstrap 95% intervals.
+  6. Direction, asking whether OFI or trade imbalance predicts the next 30 s
+     return.
+  7. A preview of the volatility-burst threshold (the top 1% of y_rv_fwd_30).
 """
 
 import argparse
@@ -79,7 +80,7 @@ def load_train(symbol: str) -> pd.DataFrame:
 
 
 def block_bootstrap(sample: pd.DataFrame, statistic, n_boot: int = N_BOOT) -> tuple[float, float]:
-    """95% interval for `statistic(sample)`, resampling whole hours."""
+    """Return a 95% interval for `statistic(sample)`, resampling whole hours."""
     groups = [g for _, g in sample.groupby("hour_block")]
     reps = []
     for _ in range(n_boot):
@@ -89,7 +90,8 @@ def block_bootstrap(sample: pd.DataFrame, statistic, n_boot: int = N_BOOT) -> tu
 
 
 def partial_rank_corr(df: pd.DataFrame, x: str, y: str, controls: list[str]) -> float:
-    """Spearman correlation of x and y after regressing both (ranked) on the controls."""
+    """Return the Spearman correlation of x and y after regressing both, ranked,
+    on the controls."""
     ranks = df[[x, y] + controls].rank().to_numpy()
     Z = np.column_stack([np.ones(len(ranks)), ranks[:, 2:]])
     resid = ranks[:, :2] - Z @ np.linalg.lstsq(Z, ranks[:, :2], rcond=None)[0]
@@ -111,7 +113,7 @@ def cont_section(df: pd.DataFrame, symbol: str) -> None:
     d["dp_ticks"] = (d["mid"].to_numpy() - prev_mid) / tick
     d["ofi_coins"] = d["f_ofi_l0_10"] / d["mid"]
     d["ofi5_coins"] = d["f_ofi_l5_10"] / d["mid"]
-    d["depth_coins"] = d["f_depth_l0_usd"] / 2 / d["mid"]          # average of bid and ask
+    d["depth_coins"] = d["f_depth_l0_usd"] / 2 / d["mid"]          # The average of the bid and ask sides.
     d["window"] = d["system_time"].dt.floor("30min")
     d = d.dropna(subset=["dp_ticks"])
 

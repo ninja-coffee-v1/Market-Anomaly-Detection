@@ -1,6 +1,6 @@
-"""Load the 1-second order-book Parquet data with recording-artefact annotations.
+"""Loads the 1-second order-book Parquet data with recording-artefact annotations.
 
-Every analysis should read the data through `lob_view`, so the handling of
+Every analysis should read the data through `lob_view`, so that the handling of
 recorder artefacts is defined once, here.
 
     import duckdb
@@ -12,27 +12,29 @@ recorder artefacts is defined once, here.
 
 Columns added to the raw data
 -----------------------------
-dt_prev             seconds since the previous row (NULL for the first row)
+dt_prev             the seconds since the previous row (NULL for the first row).
 rows_since_restart  0 for the first row after a recording gap (or the very
-                    first row of the recording), 1 for the next row, ...
-warmup              TRUE for the first WARMUP_ROWS rows after a restart. Their
+                    first row of the recording), 1 for the next row, and so on.
+warmup              TRUE for the first WARMUP_ROWS rows after a restart, whose
                     flow columns are distorted by the recorder reconnecting
-                    (trades and cancels near zero, limit orders inflated).
+                    (trades and cancels are near zero and limit orders inflated).
 repeated            TRUE when the row is a copy of the previous row produced by a
-                    recorder stall: the whole book AND every flow column are
-                    identical. Stalls last ~10 s and repeat the last snapshot,
-                    flows included, so trades are counted many times over (about
-                    7% of BTC volume). Counted as a copy when the repeated flows
-                    are non-zero (identical non-zero flows cannot be real), or
-                    when the run of repeats is at least STALL_MIN_ROWS long. A
-                    short repeat with zero flows is a genuinely quiet second and
-                    is kept. The first row of a stall is real and is kept.
-exclude             warmup OR repeated. Rows are kept in the data but excluded
-                    from training, evaluation and anomaly injection.
-secs_since_4h       seconds since the last 00/04/08/12/16/20:00 UTC mark. The
+                    recorder stall, so the whole book and every flow column are
+                    identical. Stalls last about 10 s and repeat the last
+                    snapshot, flows included, so trades are counted many times
+                    over (about 7% of BTC volume). A row counts as a copy when
+                    the repeated flows are non-zero (identical non-zero flows
+                    cannot be real), or when the run of repeats is at least
+                    STALL_MIN_ROWS long. A short repeat with zero flows is a
+                    genuinely quiet second and is kept, as is the first row of
+                    a stall, which is real.
+exclude             warmup OR repeated. These rows are kept in the data but are
+                    excluded from training, evaluation and anomaly injection.
+secs_since_4h       the seconds since the last 00/04/08/12/16/20:00 UTC mark. The
                     recorder restarts just before each mark, and the minutes
-                    after it are also unusually active (4-hour candle closes,
-                    funding times elsewhere), so alerts are checked against this.
+                    after it are also unusually active (4-hour candle closes, and
+                    funding times on other venues), so alerts are checked
+                    against this.
 """
 
 from pathlib import Path
@@ -42,14 +44,15 @@ import duckdb
 ROOT = Path(__file__).resolve().parents[2]
 PARQUET_GLOB = (ROOT / "data" / "processed" / "lob_1s" / "**" / "*.parquet").as_posix()
 
-GAP_SECONDS = 1.5   # a step longer than this between rows counts as a recording gap
+GAP_SECONDS = 1.5   # A step longer than this between rows counts as a recording gap.
 # Rows after a restart whose flow columns are unreliable. BTC records almost no
-# flows for ~19 rows, then a catch-up burst; 60 covers that for every coin.
-# This is noted for future training and evaluation, but not removed from the data.
+# flows for about 19 rows, followed by a catch-up burst, and 60 covers this for
+# every coin. These rows are flagged for training and evaluation, but are not
+# removed from the data.
 WARMUP_ROWS = 60
-# Zero-flow repeats in runs at least this long are stalls
+# Zero-flow repeats in runs at least this long are treated as stalls.
 STALL_MIN_ROWS = 5
-# The recorder restarts just before each 00/04/08/12/16/20:00 UTC mark
+# The recorder restarts just before each 00/04/08/12/16/20:00 UTC mark.
 SECS_PER_4H = 14_400
 
 _LEVELS = range(15)
@@ -59,7 +62,7 @@ _FLOWS = ["buys", "sells"] + [f"{s}_{c}_notional_{k}" for s in _SIDES for c in (
 
 
 def lob_view(con: duckdb.DuckDBPyConnection, name: str = "lob") -> None:
-    """Create (or replace) a view over the order-book data with artefact annotations."""
+    """Create, or replace, a view over the order-book data with the artefact annotations."""
     con.execute("SET TimeZone = 'UTC'")
     row_hash = f"hash({', '.join(_STATE + _FLOWS)})"
     con.execute(

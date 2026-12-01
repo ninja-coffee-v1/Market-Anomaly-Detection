@@ -1,33 +1,34 @@
-"""Evaluate detectors with the fixed harness (docs/DESIGN.md, "Evaluation").
+"""Evaluates detectors with the fixed harness (docs/DESIGN.md, "Evaluation").
 
-Usage (from the repo root, after features, natural labels and injections exist):
+Usage, from the repo root, once the features, natural labels and injections exist:
     python -m src.evaluate.run --symbol BTC                       # validation, all baselines
     python -m src.evaluate.run --symbol BTC --detectors recent_vol max_abs_z
-    python -m src.evaluate.run --symbol BTC --factors             # + strength sweep (validation)
-    python -m src.evaluate.run --symbol BTC --factors --workers 4 # same results, 4 processes
-    python -m src.evaluate.run --symbol BTC --detectors robust_z_60m --tag zmad   # own output file
-    python -m src.evaluate.run --symbol BTC --split test --final  # ONCE, for the final results
+    python -m src.evaluate.run --symbol BTC --factors             # adds the strength sweep (validation)
+    python -m src.evaluate.run --symbol BTC --factors --workers 4 # the same results, using 4 processes
+    python -m src.evaluate.run --symbol BTC --detectors robust_z_60m --tag zmad   # its own output file
+    python -m src.evaluate.run --symbol BTC --split test --final  # once only, for the final results
 
-For every detector:
-  1. fit on the training score points;
-  2. set the alert threshold on the uninjected validation split (10 alerts per
-     day, 30 s refractory) and freeze it;
-  3. natural events on the evaluated split: lift with a 1-hour block-bootstrap
-     interval (test: with and without 18 April), paired lift differences
-     against each baseline, lead time to burst onsets, direction at alerts;
-  4. F3: do alerts cluster on recording-artefact markers?
-  5. synthetic injections: each replicate is applied to the raw rows, the
-     features are rebuilt by the normal feature code, and the frozen threshold
-     is applied; recall by strength and type, precision, F1;
-  6. speed: p50/p99 time to score one snapshot, replaying the raw rows it needs
-     (feature computation included).
+For every detector, the run does the following:
+  1. fits it on the training score points;
+  2. sets the alert threshold on the uninjected validation split (10 alerts per
+     day, with a 30 s refractory period) and freezes it;
+  3. evaluates natural events on the chosen split: the lift with a 1-hour
+     block-bootstrap interval (on test, with and without 18 April), paired lift
+     differences against each baseline, the lead time to burst onsets, and the
+     direction at alerts;
+  4. checks F3, which asks whether alerts cluster on recording-artefact markers;
+  5. evaluates synthetic injections. Each replicate is applied to the raw rows,
+     the features are rebuilt by the normal feature code, and the frozen
+     threshold is applied, giving recall by strength and type, precision and F1;
+  6. measures speed as the p50 and p99 time to score one snapshot, replaying
+     the raw rows it needs (feature computation included).
 
-The test split is used once: `--split test` needs `--final`, refuses to run
-with uncommitted changes under src/ or docs/, and appends every use to
+The test split is only used once. `--split test` needs `--final`, refuses to
+run with uncommitted changes under src/ or docs/, and records every use in
 reports/eval/TEST_USES.log.
 
-Writes reports/eval/{SYMBOL}_{split}.json (or {SYMBOL}_{split}_{TAG}.json with
---tag, so runs don't overwrite each other) and prints a summary.
+The run writes reports/eval/{SYMBOL}_{split}.json, or {SYMBOL}_{split}_{TAG}.json
+with --tag so that runs do not overwrite each other, and prints a summary.
 """
 
 import argparse
@@ -55,8 +56,8 @@ LABELS = ROOT / "data" / "processed" / "labels"
 OUT_DIR = ROOT / "reports" / "eval"
 CRASH_DAY = "2021-04-18"
 TIMING_N = 1000
-FEATURE_LOOKBACK = 61     # longest trailing feature window + the row before it
-RESCORE_RTOL = 1e-9       # feature differences below this x the column maximum are rounding noise
+FEATURE_LOOKBACK = 61     # The longest trailing feature window, plus the row before it.
+RESCORE_RTOL = 1e-9       # Feature differences below this x the column maximum are treated as rounding noise.
 
 
 def load(con: duckdb.DuckDBPyConnection, symbol: str) -> pd.DataFrame:
@@ -73,9 +74,10 @@ def seconds(ts: pd.Series) -> np.ndarray:
 
 
 def score_from(det, feats: pd.DataFrame, first: int) -> np.ndarray:
-    """Scores for rows >= first (NaN before). Detectors are causal (tested), so
-    scoring from `history` rows earlier gives the same values as scoring the
-    whole recording, much faster for rolling models."""
+    """Return the scores for rows >= first, with NaN before them. Detectors are
+    causal (which is tested), so scoring from `history` rows earlier gives the
+    same values as scoring the whole recording, and is much faster for rolling
+    models."""
     lo = max(0, first - det.history)
     out = np.full(len(feats), np.nan)
     out[lo:] = det.score(feats.iloc[lo:])
@@ -83,18 +85,19 @@ def score_from(det, feats: pd.DataFrame, first: int) -> np.ndarray:
 
 
 def changed_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Rows where any column of `b` differs from `a` by more than RESCORE_RTOL x
-    that column's largest finite |value| in `a`, or differs in NaN/inf status.
+    """Return the rows where any column of `b` differs from `a` by more than
+    RESCORE_RTOL x that column's largest finite |value| in `a`, or where the
+    NaN or inf status differs.
 
-    pandas' rolling sums keep a running total, so adding and later removing an
-    injected value leaves last-digit noise in every later window. That noise
-    scales with the column's size, not with each value (OFI sums near zero
-    have per-value relative noise up to 4e-6), hence the per-column scale.
-    Measured on BTC validation: noise at most 1.3e-11 x the column maximum
-    (NOTES.md Step 20)."""
+    pandas computes rolling sums with a running total, so adding and later
+    removing an injected value leaves last-digit noise in every later window.
+    That noise scales with the size of the column rather than with each value
+    (OFI sums near zero have a per-value relative noise of up to 4e-6), which
+    is why the tolerance is set per column. On BTC validation the noise was
+    measured at no more than 1.3e-11 x the column maximum (NOTES.md Step 20)."""
     fin_a, fin_b = np.isfinite(a), np.isfinite(b)
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN columns
+        warnings.simplefilter("ignore", RuntimeWarning)          # All-NaN columns are expected here.
         scale = np.nan_to_num(np.nanmax(np.where(fin_a, np.abs(a), np.nan), axis=0), nan=0.0)
     with np.errstate(invalid="ignore"):
         close = ((a == b) | (np.isnan(a) & np.isnan(b))
@@ -103,18 +106,20 @@ def changed_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def rescore_changed(det, base: np.ndarray, feats: pd.DataFrame, injected: pd.DataFrame) -> np.ndarray:
-    """Scores on `injected`, recomputing only what the injection can change.
+    """Return the scores on `injected`, recomputing only what the injection can
+    change.
 
-    Detectors are causal with bounded memory: the score of row j uses rows
-    j - history .. j only. So only rows within `history` after a row whose
-    features changed (changed_rows) can differ; everywhere else the uninjected
-    score `base` is reused. Alerts match full rescoring (NOTES.md Steps 19-20)."""
+    Detectors are causal with bounded memory, so the score of row j only uses
+    rows j - history to j. Therefore only rows within `history` after a row
+    whose features changed (see changed_rows) can differ, and the uninjected
+    score `base` is reused everywhere else. The resulting alerts match those
+    from full rescoring (NOTES.md Steps 19 and 20)."""
     cols = [c for c in feats.columns if c.startswith("f_")]
     changed = changed_rows(feats[cols].to_numpy(dtype=float), injected[cols].to_numpy(dtype=float))
     out = base.copy()
     if len(changed) == 0:
         return out
-    # merge [c, c + history] intervals
+    # Merge the overlapping [c, c + history] intervals, so each stretch is scored once.
     starts, ends = [changed[0]], [changed[0] + det.history]
     for c in changed[1:]:
         if c <= ends[-1] + 1:
@@ -152,14 +157,14 @@ def natural(feats, t, eval_mask, alerts, periods):
     out, hours = {}, {}
     for name, pmask in periods.items():
         m = eval_mask & pmask
-        # blocks = clock hours with any row in the period, the same set for every detector
+        # The bootstrap blocks are the clock hours with any row in the period, the same for every detector.
         hours[name] = H.hour_table(t[m], labelled[m], burst[m], is_alert[m])
         a_in = alerts[m[alerts]]
         out[name] = {
             "lift": H.lift(hours[name]),
             "lead_time": H.lead_summary(H.lead_times(t[a_in], t[onset & m])),
         }
-    # direction: exploratory, at alert moments vs all labelled moments of the split
+    # Direction is exploratory, comparing alert moments with all labelled moments of the split.
     fwd = feats["y_ret_fwd_30"].to_numpy()
     every = np.flatnonzero(labelled & eval_mask)
     out["direction"] = {
@@ -172,7 +177,7 @@ def natural(feats, t, eval_mask, alerts, periods):
 
 # ---------------------------------------------------------------- synthetic
 
-_STATE: dict = {}   # what one injected copy needs; set once per worker process
+_STATE: dict = {}   # What one injected copy needs. It is set once per worker process.
 
 
 def _set_state(state: dict) -> None:
@@ -181,8 +186,10 @@ def _set_state(state: dict) -> None:
 
 
 def _one_copy(lg: pd.DataFrame) -> tuple[dict, float]:
-    """Inject one copy, rebuild its features, and apply each frozen threshold.
-    Returns {detector: (detected per injection, alerts, true alerts)} and the seconds taken."""
+    """Inject one copy, rebuild its features and apply each frozen threshold.
+
+    Returns {detector: (detected per injection, alerts, true alerts)} and the
+    time taken in seconds."""
     s = _STATE
     t0 = time.perf_counter()
     fi = compute_features(apply_injections(s["raw"], lg, s["tick"]), s["tick"])
@@ -196,14 +203,15 @@ def _one_copy(lg: pd.DataFrame) -> tuple[dict, float]:
 
 
 def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log, group_col, workers=1):
-    """Recall per (group, type) and precision per detector, over all replicates in `log`.
+    """Return the recall per (group, type) and the precision per detector, over
+    all replicates in `log`.
 
-    Injection changes book and flow columns only, never the artefact flags, so
-    the scorable rows are the same as in the uninjected data. Scores are
-    recomputed only where an injection can change them (rescore_changed).
-    With workers > 1 the injected copies run in separate processes; results
-    are combined in the same (sorted) order as a serial run, so the output is
-    identical (checked; NOTES.md Step 20)."""
+    Injection only changes book and flow columns, never the artefact flags, so
+    the scorable rows are the same as in the uninjected data. Scores are only
+    recomputed where an injection can change them (see rescore_changed). With
+    workers > 1, the injected copies run in separate processes, and the results
+    are combined in the same sorted order as a serial run, so the output is
+    identical (this was checked, NOTES.md Step 20)."""
     state = {"raw": raw, "feats": feats, "t": t, "tick": tick, "dets": dets, "thresholds": thresholds,
              "base_scores": base_scores, "src_row": feats["src_row"].to_numpy(),
              "valid": feats["score_point"].to_numpy() & eval_mask}
@@ -225,8 +233,8 @@ def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log
         _STATE.clear()
 
     rows = {name: [] for name in dets}
-    alert_tot = {name: [0, 0] for name in dets}   # [alerts, detections]
-    for key, lg in groups:                         # sorted order, whatever order the copies finished in
+    alert_tot = {name: [0, 0] for name in dets}   # Alerts and detections.
+    for key, lg in groups:                         # Sorted order, whatever order the copies finished in.
         for name, (detected, n_alerts, n_true) in results[key][0].items():
             rows[name].append(lg.assign(detected=detected))
             alert_tot[name][0] += n_alerts
@@ -299,12 +307,12 @@ def main() -> None:
     dets = {name: DETECTORS[name]().fit(feats[(split == "train") & sp]) for name in args.detectors}
     is_val = split == "validation"
     scores = {}
-    for name, det in dets.items():                      # validation precedes test: score from there
+    for name, det in dets.items():                      # Validation comes before test, so scoring starts there.
         t0 = time.perf_counter()
         scores[name] = score_from(det, feats, int(np.argmax(is_val)))
         print(f"  scored {name} ({time.perf_counter() - t0:.0f}s)", flush=True)
 
-    # thresholds: uninjected validation, 10 alerts per day, frozen
+    # The thresholds are set on uninjected validation data at 10 alerts per day, then frozen.
     target = H.budget(int(is_val.sum()))
     thresholds = {name: H.fit_threshold(s, is_val & sp, t, target) for name, s in scores.items()}
 
@@ -330,7 +338,7 @@ def main() -> None:
             "f3_artefacts": H.artefact_check(markers, alerts, eval_mask & sp & np.isfinite(s)),
         }
 
-    # paired lift differences against every baseline (same resampled hours)
+    # Paired lift differences against every baseline, using the same resampled hours.
     for name in scores:
         diffs = {}
         for base in BASELINES:
@@ -338,7 +346,7 @@ def main() -> None:
                 continue
             diffs[base] = {}
             for p in periods:
-                d = H.lift_samples(hours[name][p]) - H.lift_samples(hours[base][p])   # same hours: paired
+                d = H.lift_samples(hours[name][p]) - H.lift_samples(hours[base][p])   # Paired, as the hours match.
                 point = (report["detectors"][name]["natural"][p]["lift"]["point"]
                          - report["detectors"][base]["natural"][p]["lift"]["point"])
                 diffs[base][p] = H.summarise(point, d)
@@ -350,7 +358,7 @@ def main() -> None:
         assert (raw["src_row"].to_numpy() == feats["src_row"].to_numpy()).all()
     runs = [] if args.no_synthetic else [("synthetic", "injections", "strength")]
     if args.factors and not args.no_synthetic:
-        runs.append(("synthetic_factors", "injections_factors", "factor"))   # validation only (checked above)
+        runs.append(("synthetic_factors", "injections_factors", "factor"))   # Validation only, as checked above.
     for key, file, group in runs:
         log = con.execute(f"SELECT * FROM '{(LABELS / f'{args.symbol}_{file}.parquet').as_posix()}'").df()
         print(f"{key} on {args.split}:")

@@ -1,20 +1,20 @@
-"""Report recorder stalls and check the most extreme seconds for glitches.
+"""Reports recorder stalls and checks the most extreme seconds for glitches.
 
-Usage (from the repo root):
+Usage, from the repo root:
     python -m src.checks.stalls_and_extremes
 
 Stalls
-    Uses the `repeated` flag from `lob_view` (see src/ingest/load.py for the
-    definition), so this report covers exactly the rows that training and
-    evaluation exclude. Consecutive repeated rows form one stall. Reports the
-    number of stalls, their lengths, and the share of traded volume that the
-    repeats double-count (INFO).
+    This uses the `repeated` flag from `lob_view` (see src/ingest/load.py for
+    the definition), so the report covers exactly the rows that training and
+    evaluation exclude. Consecutive repeated rows form one stall. The number of
+    stalls, their lengths and the share of traded volume that the repeats
+    double-count are reported for information.
 
 Extreme seconds
-    1-second mid-price log returns above EXTREME_SD standard deviations. A
-    glitch looks like a spike that reverses the next second with NO trading
-    behind it; real moves come with heavy trading. Any glitch-signature
-    second is a FAIL.
+    These are 1-second mid-price log returns above EXTREME_SD standard
+    deviations. A glitch looks like a spike that reverses the next second with
+    no trading behind it, whereas real moves come with heavy trading. Any
+    second with the glitch signature is a failure.
 """
 
 import sys
@@ -23,7 +23,7 @@ import duckdb
 
 from src.ingest.load import GAP_SECONDS, lob_view
 
-EXTREME_SD = 20      # |1s return| above this many standard deviations
+EXTREME_SD = 20      # A 1 s return counts as extreme above this many standard deviations.
 
 STALL_QUERY = """
 WITH runs AS (  -- consecutive repeated rows share the same (src_row - row_number)

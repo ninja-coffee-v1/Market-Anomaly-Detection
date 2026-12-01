@@ -1,28 +1,29 @@
-"""Check that the flow columns are consistent with the book and with each other.
+"""Checks that the flow columns are consistent with the book and with each other.
 
-Usage (from the repo root):
+Usage, from the repo root:
     python -m src.checks.flow_consistency
 
-How the recorder builds the columns (sadighian/crypto-rl, which produced the
-dataset) explains what these checks expect:
+What these checks expect follows from how the recorder that produced the
+dataset (sadighian/crypto-rl) builds the columns:
 
-  * buys / sells add up EVERY Coinbase `match` message (fill against a resting
-    ask = buy, against a resting bid = sell).
+  * buys and sells add up every Coinbase `match` message (a fill against a
+    resting ask is a buy, and a fill against a resting bid is a sell).
   * {side}_market/limit/cancel_notional_k are counters stored on each price
     level. When a level is emptied, the level object is deleted together with
     its counters, so fills and cancels at levels used up within the second are
-    lost. The per-level flows are therefore a LOWER BOUND on true activity,
-    and miss most of it exactly when the best level is swept.
+    lost. The per-level flows are therefore a lower bound on the true activity,
+    and miss most of it precisely when the best level is swept.
 
-Checks (non-warm-up rows only, consecutive seconds only):
+The checks use non-warm-up rows and consecutive seconds only:
 
-  direction  buys >= ask-side market fills and sells >= bid-side fills, every
-             row. A swapped convention would break this immediately.
-  timing     When the best price is unchanged, the change in notional_0 matches
-             limit - cancel - market from the SAME row far more often than
-             from the NEXT row: each row's flows cover the second leading up
-             to its snapshot.
-  coverage   Share of traded volume visible in market_notional (reported only).
+  direction  buys >= ask-side market fills and sells >= bid-side fills, on
+             every row. A swapped convention would break this immediately.
+  timing     When the best price is unchanged, the change in notional_0
+             matches limit - cancel - market from the same row far more often
+             than from the next row, because each row's flows cover the second
+             leading up to its snapshot.
+  coverage   The share of traded volume visible in market_notional, which is
+             reported for information only.
 """
 
 import sys
@@ -32,12 +33,12 @@ import duckdb
 from src.ingest.load import lob_view
 
 LEVELS = range(15)
-TOL_ABS = 0.05        # $; values are stored as float32 and rounded to cents
-# Initially set to $0.05 but this caused errors at the $2M level due to Float32 rounding.
-TOL_F32 = 1e-6        # relative tolerance for comparisons of large values
-TOL_REL = 0.01        # 1% of the level's notional, for the accounting identity
-MIN_SAME_ROW = 0.80   # same-row accounting must match at least this often...
-MAX_NEXT_ROW = 0.20   # ...and the next-row alternative no more than this
+TOL_ABS = 0.05        # In USD, as values are stored as float32 and rounded to cents.
+# This was initially $0.05 alone, but that caused errors at around $2M because of float32 rounding.
+TOL_F32 = 1e-6        # A relative tolerance for comparing large values.
+TOL_REL = 0.01        # 1% of the level's notional, for the accounting identity.
+MIN_SAME_ROW = 0.80   # Same-row accounting must match at least this often,
+MAX_NEXT_ROW = 0.20   # and the next-row alternative no more often than this.
 
 
 def total(col: str) -> str:

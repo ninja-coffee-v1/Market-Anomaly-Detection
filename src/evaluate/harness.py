@@ -1,6 +1,7 @@
-"""Fixed evaluation code: every detector, baseline included, is judged by these
-functions. The rules they implement are pre-registered in docs/DESIGN.md
-("Evaluation rules"), so they are module constants, not parameters.
+"""The fixed evaluation code. Every detector, including the baselines, is judged
+by these functions. The rules they implement are pre-registered in
+docs/DESIGN.md ("Evaluation rules"), which is why they are module constants
+rather than parameters.
 """
 
 import numpy as np
@@ -15,15 +16,16 @@ MAX_LEAD_S = 300
 DETECT_AFTER_S = 10
 N_BOOT = 2000
 BOOT_SEED = 0
-F3_NEAR_4H_S = 120          # "within 2 minutes of a 4-hour mark"
-F3_AFTER_WARMUP_ROWS = 60   # "end of a warm-up": the first 60 rows after it ends
+F3_NEAR_4H_S = 120          # "Within 2 minutes of a 4-hour mark".
+F3_AFTER_WARMUP_ROWS = 60   # "The end of a warm-up", taken as the first 60 rows after it ends.
 
 
 # ---------------------------------------------------------------- alerts and the budget
 
 def alert_rows(score: np.ndarray, valid: np.ndarray, t: np.ndarray, threshold: float) -> np.ndarray:
-    """Row positions of alerts: score >= threshold at a valid row, then a refractory period."""
-    cand = np.flatnonzero(valid & (score >= threshold))   # NaN scores compare False
+    """Return the row positions of alerts, where an alert fires when the score
+    reaches the threshold at a valid row and is followed by a refractory period."""
+    cand = np.flatnonzero(valid & (score >= threshold))   # NaN scores compare as False, so never alert.
     keep, last = [], -np.inf
     for i in cand:
         if t[i] - last >= REFRACTORY_S:
@@ -33,23 +35,25 @@ def alert_rows(score: np.ndarray, valid: np.ndarray, t: np.ndarray, threshold: f
 
 
 def budget(n_rows: int) -> int:
-    """Alert count allowed for a split of n_rows one-second rows."""
+    """Return the number of alerts allowed for a split of n_rows one-second rows."""
     return int(round(ALERTS_PER_DAY * n_rows / 86_400))
 
 
 def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: int) -> float:
-    """Threshold whose alert count is closest to `target` (ties: fewer alerts).
+    """Return the threshold whose alert count is closest to `target`, choosing
+    fewer alerts in a tie.
 
-    Binary search for the highest threshold giving at least `target` alerts. The
-    count after the refractory rule is non-increasing in the threshold (up to
-    rare exceptions), so the search is over the sorted valid scores. When many
-    rows share the score at that point (e.g. a binary feature), the count can
-    jump far past the target, so the next distinct score above is also tried.
+    A binary search finds the highest threshold giving at least `target` alerts.
+    The count after the refractory rule does not increase with the threshold
+    (apart from rare exceptions), so the search runs over the sorted valid
+    scores. When many rows share the score at that point (for example with a
+    binary feature), the count can jump well past the target, so the next
+    distinct score above it is also tried.
     """
     s = np.sort(score[valid & np.isfinite(score)])[::-1]
     if len(s) == 0 or target <= 0:
         raise ValueError("nothing to set a threshold on")
-    lo, hi = 0, len(s) - 1          # find the smallest k with n_alerts(s[k]) >= target
+    lo, hi = 0, len(s) - 1          # Find the smallest k with n_alerts(s[k]) >= target.
     while lo < hi:
         mid = (lo + hi) // 2
         if len(alert_rows(score, valid, t, s[mid])) >= target:
@@ -67,7 +71,7 @@ def fit_threshold(score: np.ndarray, valid: np.ndarray, t: np.ndarray, target: i
 
 
 def wilson(k: int, n: int) -> list[float]:
-    """95% Wilson interval for a proportion k/n (hit rates, recall)."""
+    """Return the 95% Wilson interval for a proportion k/n, such as a hit rate or recall."""
     if n == 0:
         return [np.nan, np.nan]
     z, p = 1.96, k / n
@@ -79,12 +83,13 @@ def wilson(k: int, n: int) -> list[float]:
 # ---------------------------------------------------------------- natural events: lift
 
 def hour_table(t: np.ndarray, labelled: np.ndarray, burst: np.ndarray, alert: np.ndarray) -> pd.DataFrame:
-    """Per clock hour: alerts and bursts among labelled score points (the bootstrap's blocks).
+    """Count the alerts and bursts among labelled score points in each clock
+    hour, which are the blocks used by the bootstrap.
 
-    t        seconds since the epoch (UTC)
-    labelled score point with a valid 30 s label, inside the evaluated period
-    burst    y_burst_30
-    alert    boolean, True at alert rows
+    t        seconds since the epoch (UTC).
+    labelled True for score points with a valid 30 s label inside the evaluated period.
+    burst    y_burst_30.
+    alert    True at alert rows.
     """
     a = alert & labelled
     df = pd.DataFrame({"hour": (t // 3600).astype(np.int64), "n": labelled, "b": burst & labelled,
@@ -98,14 +103,14 @@ def lift_from_sums(n, b, a, ab):
 
 
 def boot_index(n_blocks: int) -> np.ndarray:
-    """Resampled block indices, shape (n_boot, n_blocks). Fixed seed: detectors
-    evaluated on the same hours get the same resamples, so their differences
-    are paired."""
+    """Return resampled block indices with shape (n_boot, n_blocks). The seed is
+    fixed, so detectors evaluated on the same hours get the same resamples and
+    their differences are paired."""
     return np.random.default_rng(BOOT_SEED).integers(0, n_blocks, size=(N_BOOT, n_blocks))
 
 
 def lift_samples(hours: pd.DataFrame) -> np.ndarray:
-    h = hours.to_numpy(dtype=float)[boot_index(len(hours))]   # (n_boot, n_blocks, 4)
+    h = hours.to_numpy(dtype=float)[boot_index(len(hours))]   # Shape (n_boot, n_blocks, 4).
     n, b, a, ab = np.moveaxis(h.sum(axis=1), 1, 0)
     return lift_from_sums(n, b, a, ab)
 
@@ -127,7 +132,8 @@ def lift(hours: pd.DataFrame) -> dict:
 # ---------------------------------------------------------------- natural events: lead time
 
 def lead_times(alert_t: np.ndarray, onset_t: np.ndarray) -> np.ndarray:
-    """Per onset: seconds since the most recent alert at or before it; NaN if none within MAX_LEAD_S."""
+    """Return, for each onset, the seconds since the most recent alert at or
+    before it, or NaN if there was none within MAX_LEAD_S."""
     alert_t = np.sort(alert_t)
     j = np.searchsorted(alert_t, onset_t, side="right") - 1
     lead = np.full(len(onset_t), np.nan)
@@ -149,7 +155,8 @@ def lead_summary(lead: np.ndarray) -> dict:
 # ---------------------------------------------------------------- direction (exploratory)
 
 def direction_hits(signal: np.ndarray, fwd_ret: np.ndarray, rows: np.ndarray) -> dict:
-    """Hit rate of sign(signal) for sign(forward return) at `rows`; ties of either excluded."""
+    """Return the hit rate of sign(signal) as a prediction of sign(forward return)
+    at `rows`. Rows where either sign is zero are excluded."""
     s, r = np.sign(signal[rows]), np.sign(fwd_ret[rows])
     use = (s != 0) & (r != 0) & np.isfinite(s) & np.isfinite(r)
     k, n = int((s[use] == r[use]).sum()), int(use.sum())
@@ -171,10 +178,12 @@ def artefact_markers(feats: pd.DataFrame) -> dict[str, np.ndarray]:
 
 
 def artefact_check(markers: dict[str, np.ndarray], alerts: np.ndarray, base: np.ndarray) -> dict:
-    """Share of alerts on each marker vs its share among all scorable rows.
+    """Compare the share of alerts on each marker with the marker's share among
+    all scorable rows.
 
-    `flag` = enriched at least 2x AND one-sided binomial p < 0.05. A flag means
-    "investigate before concluding" (F3), not an automatic failure.
+    `flag` is set when alerts are enriched at least 2x and a one-sided binomial
+    test gives p < 0.05. A flag means the result should be investigated before
+    anything is concluded (F3); it is not an automatic failure.
     """
     out = {}
     for name, m in markers.items():
@@ -191,11 +200,11 @@ def artefact_check(markers: dict[str, np.ndarray], alerts: np.ndarray, base: np.
 # ---------------------------------------------------------------- synthetic injections
 
 def match_injections(alert_src_rows: np.ndarray, log: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Which injections were detected, and which alerts were detections.
+    """Work out which injections were detected, and which alerts were detections.
 
-    Detection window of an injection: rows [start, start + n_rows - 1 + DETECT_AFTER_S]
-    (sites sit in gap-free stretches, so rows are seconds there).
-    `alert_src_rows` must be ascending (as alert_rows returns them).
+    An injection's detection window is rows [start, start + n_rows - 1 +
+    DETECT_AFTER_S]. Sites sit in gap-free stretches, so rows are seconds there.
+    `alert_src_rows` must be in ascending order, as alert_rows returns them.
     Returns (detected per injection row of `log`, true_alert per alert).
     """
     a = np.asarray(alert_src_rows)

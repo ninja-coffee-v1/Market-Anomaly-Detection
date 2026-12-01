@@ -1,20 +1,21 @@
-"""Download official 1-minute Coinbase candles covering the order-book dataset.
+"""Downloads the official 1-minute Coinbase candles covering the order-book dataset.
 
 Usage:
-    python data/download_coinbase_candles.py           # skips if already present
+    python data/download_coinbase_candles.py           # skipped if already present
     python data/download_coinbase_candles.py --force
 
-Used as an independent reference for the Kaggle order-book data: the candles
-are built by Coinbase from its own trade records, so they check our prices,
-clock and traded volume against something the dataset's recorder never touched.
+These are used as an independent reference for the Kaggle order-book data.
+Coinbase builds the candles from its own trade records, so they check our
+prices, clock and traded volume against something the dataset's recorder never
+touched.
 
-Source: Coinbase Exchange public REST API (no account or key needed),
+The source is the Coinbase Exchange public REST API, which needs no account or key:
     GET https://api.exchange.coinbase.com/products/{product}/candles
-returning at most 300 candles per request as [time, low, high, open, close, volume]
-with `time` = start of the minute (Unix seconds, UTC) and volume in the base
-currency (e.g. BTC).
+It returns at most 300 candles per request, as [time, low, high, open, close,
+volume], where `time` is the start of the minute (Unix seconds, UTC) and the
+volume is in the base currency (for example BTC).
 
-Output: data/raw/coinbase_candles/{SYMBOL}_1min.csv plus MANIFEST.json.
+The output is data/raw/coinbase_candles/{SYMBOL}_1min.csv, plus MANIFEST.json.
 """
 
 import argparse
@@ -27,11 +28,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PRODUCTS = {"BTC": "BTC-USD", "ETH": "ETH-USD", "ADA": "ADA-USD"}
-# The order-book data runs 2021-04-07 11:32 to 2021-04-19 09:54 UTC; pad by an hour.
+# The order-book data runs from 2021-04-07 11:32 to 2021-04-19 09:54 UTC, padded here by an hour.
 START = datetime(2021, 4, 7, 10, 0, tzinfo=timezone.utc)
 END = datetime(2021, 4, 19, 11, 0, tzinfo=timezone.utc)
 MAX_CANDLES = 300
-PAUSE_S = 0.25  # stay well under the public rate limit
+PAUSE_S = 0.25  # Stays well under the public rate limit.
 
 OUT_DIR = Path(__file__).resolve().parent / "raw" / "coinbase_candles"
 URL = "https://api.exchange.coinbase.com/products/{product}/candles?granularity=60&start={start}&end={end}"
@@ -39,7 +40,7 @@ URL = "https://api.exchange.coinbase.com/products/{product}/candles?granularity=
 
 def fetch(product: str, start: datetime, end: datetime) -> list[list[float]]:
     url = URL.format(product=product, start=start.isoformat(), end=end.isoformat())
-    # Coinbase rejects requests without a User-Agent; use a generic one.
+    # Coinbase rejects requests without a User-Agent, so a generic one is used.
     req = urllib.request.Request(url, headers={"User-Agent": "lob-research-script"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.load(resp)
@@ -52,7 +53,7 @@ def download_symbol(symbol: str, product: str) -> Path:
     while t < END:
         t_end = min(t + window, END)
         for c in fetch(product, t, t_end):
-            candles[int(c[0])] = c  # keyed by minute: windows share an edge
+            candles[int(c[0])] = c  # Keyed by minute, as adjacent windows share an edge.
         t = t_end
         time.sleep(PAUSE_S)
 
@@ -60,7 +61,7 @@ def download_symbol(symbol: str, product: str) -> Path:
     with path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["time", "low", "high", "open", "close", "volume"])
-        for ts in sorted(candles):  # API returns newest first; store oldest first
+        for ts in sorted(candles):  # The API returns the newest first, so they are sorted oldest first.
             w.writerow(candles[ts])
     expected = int((END - START).total_seconds() // 60)
     print(f"[done] {symbol}: {len(candles):,} candles of {expected:,} minutes "
@@ -90,7 +91,7 @@ def main() -> None:
         "downloaded_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "files": [{"path": p.name, "bytes": p.stat().st_size, "sha256": sha256_of(p)} for p in paths],
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2))  # written last = complete
+    manifest_path.write_text(json.dumps(manifest, indent=2))  # Written last, so its presence means it completed.
 
 
 if __name__ == "__main__":
