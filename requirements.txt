@@ -14,3 +14,7 @@ scikit-learn==1.9.1
 statsmodels==0.15.0
 matplotlib==3.11.2
 pytest==9.2.0
+
+# Ladder step 4 (autoencoder), CPU-only build. Install with:
+#   .venv\Scripts\python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0

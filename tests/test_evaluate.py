@@ -1,10 +1,10 @@
 """Tests for the evaluation harness (src/evaluate/).
 
-Each rule the harness fixes in advance has a test that a plausible wrong
-implementation would fail: the refractory period, the budget, the detection
-window's edges, lead times, the lift arithmetic, and detector causality.
-The rolling z-score/MAD detector has its own tests on a longer table, since
-its window doesn't fit in the 400-row synthetic book.
+Each rule that the harness fixes in advance has a test that a plausible wrong
+implementation would fail. These cover the refractory period, the budget, the
+edges of the detection window, lead times, the lift arithmetic and detector
+causality. The rolling z-score/MAD detector and BOCPD have their own tests on a
+longer table, as their windows do not fit in the 400-row synthetic book.
 """
 
 import numpy as np
@@ -15,6 +15,7 @@ from src.evaluate import harness as H
 from src.evaluate.detectors import BOCPD, DETECTORS, LADDER_DROP, RollingRobustZ
 from src.evaluate.run import changed_rows, rescore_changed
 from src.features.build import compute_features
+from src.ingest.load import WARMUP_ROWS
 from tests.test_features import TICK, synthetic_raw
 
 
@@ -23,9 +24,9 @@ from tests.test_features import TICK, synthetic_raw
 def test_refractory_suppresses_a_run_but_not_a_later_event():
     t = np.arange(100.0)
     score = np.zeros(100)
-    score[10:50] = 1.0          # 40 s above threshold
+    score[10:50] = 1.0          # 40 s above the threshold.
     valid = np.ones(100, dtype=bool)
-    assert H.alert_rows(score, valid, t, 1.0).tolist() == [10, 40]   # 40 = 10 + 30, allowed again
+    assert H.alert_rows(score, valid, t, 1.0).tolist() == [10, 40]   # 40 = 10 + 30, so an alert is allowed again.
 
 
 def test_alerts_never_on_invalid_rows_or_nan_scores():
@@ -36,7 +37,7 @@ def test_alerts_never_on_invalid_rows_or_nan_scores():
 
 
 def test_refractory_is_in_seconds_not_rows():
-    t = np.array([0.0, 1, 2, 100, 101])     # a gap between rows 2 and 3
+    t = np.array([0.0, 1, 2, 100, 101])     # A gap between rows 2 and 3.
     score = np.ones(5)
     assert H.alert_rows(score, np.ones(5, bool), t, 1.0).tolist() == [0, 3]
 
@@ -55,16 +56,16 @@ def test_threshold_steps_over_a_plateau_of_tied_scores():
     n = 2 * 86_400
     t, valid = np.arange(n, dtype=float), np.ones(n, dtype=bool)
     score = np.zeros(n)
-    score[np.arange(0, n, 600)] = 5.0      # 288 tied, well-separated events
-    score[np.arange(300, 300 + 18 * 600, 600)] = 6.0 + np.arange(18)   # 18 distinct higher ones
+    score[np.arange(0, n, 600)] = 5.0      # 288 tied, well-separated events.
+    score[np.arange(300, 300 + 18 * 600, 600)] = 6.0 + np.arange(18)   # 18 distinct higher ones.
     thr = H.fit_threshold(score, valid, t, 20)
-    assert thr == 6.0 and len(H.alert_rows(score, valid, t, thr)) == 18   # 18 is closer to 20 than 306
+    assert thr == 6.0 and len(H.alert_rows(score, valid, t, thr)) == 18   # 18 is closer to 20 than 306 is.
 
 
 # ---------------------------------------------------------------- synthetic matching
 
 def test_detection_window_edges():
-    log = pd.DataFrame({"start_src_row": [1000], "n_rows": [5]})   # window rows 1000-1004
+    log = pd.DataFrame({"start_src_row": [1000], "n_rows": [5]})   # The window covers rows 1000-1004.
     last_ok = 1004 + H.DETECT_AFTER_S
     for row, hit in ((999, False), (1000, True), (last_ok, True), (last_ok + 1, False)):
         detected, true_alert = H.match_injections(np.array([row]), log)
@@ -88,11 +89,11 @@ def test_lead_time_uses_the_most_recent_alert_within_the_limit():
 
 
 def test_lift_arithmetic_and_bootstrap():
-    # 2 hours; base rate 10/200 = 5%; alerts 4, of which 2 followed by a burst -> 50% -> lift 10
+    # 2 hours, with a base rate of 10/200 = 5% and 4 alerts, 2 of them followed by a burst, so 50% and a lift of 10.
     hours = pd.DataFrame({"n": [100, 100], "b": [5, 5], "a": [2, 2], "ab": [1, 1]})
     out = H.lift(hours)
     assert out["point"] == pytest.approx(10.0)
-    assert out["ci95"] == pytest.approx([10.0, 10.0])   # identical hours: no spread
+    assert out["ci95"] == pytest.approx([10.0, 10.0])   # The hours are identical, so there is no spread.
 
 
 def test_hour_table_counts_only_labelled_rows():
@@ -110,8 +111,8 @@ def test_hour_table_counts_only_labelled_rows():
 def test_artefact_check_flags_enriched_marker():
     n = 10_000
     marker = np.zeros(n, bool)
-    marker[:100] = True                          # 1% of rows
-    alerts = np.r_[np.arange(10), np.arange(5000, 5010)]   # half the alerts on the marker
+    marker[:100] = True                          # 1% of rows.
+    alerts = np.r_[np.arange(10), np.arange(5000, 5010)]   # Half of the alerts are on the marker.
     out = H.artefact_check({"m": marker}, alerts, np.ones(n, bool))["m"]
     assert out["flag"] and out["enrichment"] == pytest.approx(50)
     out = H.artefact_check({"m": marker}, np.arange(5000, 5020), np.ones(n, bool))["m"]
@@ -122,18 +123,18 @@ def test_artefact_check_flags_enriched_marker():
 
 def fitted_on_synthetic(name):
     feats = compute_features(synthetic_raw(), TICK)
-    det = DETECTORS[name]().fit(feats[feats["score_point"]])
-    if det.history > len(feats) // 2:
+    det = DETECTORS[name]()
+    if det.history > len(feats) // 2:      # Checked before fitting, as there may be nothing to fit on.
         pytest.skip("history longer than the synthetic book: tested on a longer table below")
-    return feats, det
+    return feats, det.fit(feats[feats["score_point"]])
 
 
 @pytest.mark.parametrize("name", sorted(DETECTORS))
 def test_detector_is_causal(name):
-    """Scoring a truncated table must not change the scores of the rows kept."""
+    """Scoring a truncated table must not change the scores of the rows it keeps."""
     feats, det = fitted_on_synthetic(name)
     full = det.score(feats)
-    assert np.isfinite(full).any()          # an all-NaN detector would pass trivially
+    assert np.isfinite(full).any()          # An all-NaN detector would otherwise pass trivially.
     for cut in (120, 250, 330):
         np.testing.assert_array_equal(det.score(feats.iloc[:cut]), full[:cut])
 
@@ -143,13 +144,17 @@ def test_detector_scores_every_clean_row(name):
     feats, det = fitted_on_synthetic(name)
     score = det.score(feats)
     assert len(score) == len(feats)
-    full = feats["score_point"] & feats.filter(like="f_").notna().all(axis=1)   # every feature present
-    assert full.sum() > 50 and np.isfinite(score[full.to_numpy()]).all()
+    full = feats["score_point"] & feats.filter(like="f_").notna().all(axis=1)   # Every feature is present.
+    # A windowed detector needs `history` rows of the segment before it can score.
+    full &= feats["rows_since_restart"] >= WARMUP_ROWS + 60 + det.history
+    if full.sum() < 20:
+        pytest.skip("too few rows with a full history in the synthetic book: tested on a longer table below")
+    assert np.isfinite(score[full.to_numpy()]).all()
 
 
 # ---------------------------------------------------------------- rolling z-score / MAD
 
-WINDOW = 120   # short window so a small table holds several blocks of history
+WINDOW = 120   # A short window, so that a small table holds several blocks of history.
 
 
 def long_feats() -> pd.DataFrame:
@@ -157,8 +162,8 @@ def long_feats() -> pd.DataFrame:
     rng = np.random.default_rng(1)
     cols = ["f_a", "f_b", "f_ret_1s"] + list(LADDER_DROP)
     df = pd.DataFrame(rng.normal(size=(n, len(cols))), columns=cols)
-    df["f_ret_1s"] = np.where(rng.random(n) < 0.8, 0.0, rng.normal(size=n))   # usually exactly 0: MAD = 0
-    df["src_row"] = np.arange(n) + 7          # blocks not aligned with the table start
+    df["f_ret_1s"] = np.where(rng.random(n) < 0.8, 0.0, rng.normal(size=n))   # Usually exactly 0, so the MAD is 0.
+    df["src_row"] = np.arange(n) + 7          # Blocks are not aligned with the start of the table.
     df["score_point"] = rng.random(n) > 0.1
     return df
 
@@ -191,19 +196,19 @@ def test_robust_z_uses_only_clean_rows_before_its_block():
     det = fitted(df)
     pos = 650
     block = df["src_row"].to_numpy() // 60
-    start = int(np.flatnonzero(block == block[pos])[0])      # first row of pos's block
+    start = int(np.flatnonzero(block == block[pos])[0])      # The first row of pos's block.
 
     def shifted(rows):
         d = df.copy()
-        d.loc[rows, "f_a"] += 100.0           # shift many rows: enough to move a median
+        d.loc[rows, "f_a"] += 100.0           # Shift many rows, which is enough to move a median.
         return det.score(d)[pos]
 
     hist = np.arange(start - WINDOW, start)
     excluded = ~df["score_point"].to_numpy()
     base = det.score(df)[pos]
-    assert shifted(hist[~excluded[hist]][-30:]) != base     # clean history rows: used
-    assert shifted(hist[excluded[hist]]) == base            # excluded history rows: ignored
-    assert shifted(range(start, pos)) == base               # same block: stats frozen for the minute
+    assert shifted(hist[~excluded[hist]][-30:]) != base     # Clean history rows are used.
+    assert shifted(hist[excluded[hist]]) == base            # Excluded history rows are ignored.
+    assert shifted(range(start, pos)) == base               # Within the same block, the statistics are frozen for the minute.
 
 
 def test_robust_z_ignores_dropped_features_and_handles_zero_mad():
@@ -212,9 +217,9 @@ def test_robust_z_ignores_dropped_features_and_handles_zero_mad():
     assert not set(LADDER_DROP) & set(det.cols)
     base = det.score(df)
     d = df.copy()
-    d["f_trade_usd"] = 1e9                     # dropped: no effect
+    d["f_trade_usd"] = 1e9                     # This feature is dropped, so it has no effect.
     np.testing.assert_array_equal(det.score(d), base)
-    d.loc[900, "f_ret_1s"] = 50.0             # MAD 0 -> mean-AD fallback gives a finite, large z
+    d.loc[900, "f_ret_1s"] = 50.0             # The MAD is 0, so the mean-AD fallback gives a large but finite z.
     z = det.score(d)[900]
     assert np.isfinite(z) and z > 10
 
@@ -231,8 +236,8 @@ def test_iforest_transform_logs_only_unbounded_features():
     np.testing.assert_array_equal(x[:, bounded], raw[:, bounded])
     log = det.transform.log
     ok = np.isfinite(raw[:, log])
-    assert (np.sign(x[:, log][ok]) == np.sign(raw[:, log][ok])).all()     # sign kept
-    col = det.cols.index("f_trade_usd_10")                                       # monotone
+    assert (np.sign(x[:, log][ok]) == np.sign(raw[:, log][ok])).all()     # The sign is kept.
+    col = det.cols.index("f_trade_usd_10")                                       # The transform is monotone.
     order = np.argsort(raw[:, col])
     v = x[order, col]
     assert (np.diff(v[np.isfinite(v)]) >= 0).all()
@@ -255,21 +260,20 @@ def test_iforest_is_frozen_and_reproducible():
     train = feats[feats["score_point"]]
     a = DETECTORS["iforest_t100_s256"]().fit(train).score(feats)
     b = DETECTORS["iforest_t100_s256"]().fit(train).score(feats)
-    np.testing.assert_array_equal(a, b)                    # fixed seed
+    np.testing.assert_array_equal(a, b)                    # The seed is fixed.
 
 
 @pytest.mark.parametrize("copied", [False, True])
 @pytest.mark.parametrize("name", sorted(DETECTORS))
 def test_scoring_never_changes_the_feature_table(name, copied):
-    """Detectors share one feature table in run.py: none may write into it.
+    """Detectors share one feature table in run.py, so none of them may write into it.
 
-    Both memory layouts are tried: with pandas 3, to_numpy() on a copied frame
-    can return a writable VIEW, so an in-place edit would corrupt the table.
+    Both memory layouts are tried, because with pandas 3, to_numpy() on a copied
+    frame can return a writable view, so an in-place edit would corrupt the table.
     """
-    feats = compute_features(synthetic_raw(), TICK)
+    feats, det = fitted_on_synthetic(name)
     if copied:
         feats = feats.copy()
-    det = DETECTORS[name]().fit(feats[feats["score_point"]])
     before = feats.copy(deep=True)
     det.score(feats)
     pd.testing.assert_frame_equal(feats, before)
@@ -277,26 +281,27 @@ def test_scoring_never_changes_the_feature_table(name, copied):
 
 
 def test_robust_z_scale_type_is_fixed_per_feature_on_train():
-    """A feature whose training MAD is 0 keeps a mean-AD scale even in a window
-    where >50% of values are tiny but non-zero (its MAD there is positive but
-    tiny). Deciding per window made 1 s returns score z ~ 200 on validation."""
-    df = long_feats()                                   # f_ret_1s: 80% exactly 0 -> training MAD 0
+    """A feature whose training MAD is 0 keeps a mean-AD scale, even in a window
+    where more than half of the values are tiny but non-zero (so its MAD there
+    is positive but tiny). Deciding this per window made 1 s returns score a z
+    of about 200 on validation."""
+    df = long_feats()                                   # f_ret_1s is exactly 0 80% of the time, so its training MAD is 0.
     det = fitted(df)
     assert det.use_meanad[det.cols.index("f_ret_1s")]
     busy = df.copy()
     rng = np.random.default_rng(2)
     busy["f_ret_1s"] = np.where(rng.random(len(busy)) < 0.6, 1e-3 * rng.choice([-1, 1], len(busy)),
-                                rng.normal(size=len(busy)))   # 60% tiny moves: window MAD ~ 1e-3
-    busy.loc[900, "f_ret_1s"] = 1.0                    # an ordinary-sized value
+                                rng.normal(size=len(busy)))   # 60% tiny moves, so the window's MAD is about 1e-3.
+    busy.loc[900, "f_ret_1s"] = 1.0                    # An ordinary-sized value.
     z = det.score(busy)[900]
-    assert z < 5, z                                    # per-window MAD would give ~1,000 (or the floor)
+    assert z < 5, z                                    # A per-window MAD would give about 1,000 (or the floor).
 
 
 
 # ---------------------------------------------------------------- BOCPD
 
 class SmallBOCPD(BOCPD):
-    """Same algorithm with short windows, so a small table holds several blocks."""
+    """The same algorithm with short windows, so that a small table holds several blocks."""
     LOOKBACK = 120
     RMAX = 120
 
@@ -327,13 +332,13 @@ def test_bocpd_predictive_is_the_student_t():
 def test_bocpd_flags_a_mean_shift_soon_after_it_and_not_before():
     rng = np.random.default_rng(0)
     v = rng.normal(size=1_000)
-    v[700:] += 6.0                                   # a clear regime change at row 700
+    v[700:] += 6.0                                   # A clear regime change at row 700.
     df = one_feature(v)
     score = fitted_bocpd(df).score(df)
-    p_recent = 1 - np.exp(-score)                     # score = -log P(no change in the last 10 s)
-    calm = p_recent[400:690]                         # a lone 3-sigma draw can spike briefly,
-    assert np.nanmedian(calm) < 0.05 and np.nanpercentile(calm, 95) < 0.5   # but calm stays low
-    assert np.nanmax(p_recent[700:715]) > 0.9        # detected within a few seconds
+    p_recent = 1 - np.exp(-score)                     # The score is -log P(no change in the last 10 s).
+    calm = p_recent[400:690]                         # A lone 3-sigma draw can spike briefly,
+    assert np.nanmedian(calm) < 0.05 and np.nanpercentile(calm, 95) < 0.5   # but calm periods stay low.
+    assert np.nanmax(p_recent[700:715]) > 0.9        # Detected within a few seconds.
 
 
 def test_bocpd_is_causal_and_ignores_excluded_rows():
@@ -348,14 +353,14 @@ def test_bocpd_is_causal_and_ignores_excluded_rows():
         assert kept.sum() > 0
         np.testing.assert_array_equal(part[kept], full[start:stop][kept])
     d = df.copy()
-    d.loc[~clean, "f_a"] = 1e6                       # values on excluded rows: never used
+    d.loc[~clean, "f_a"] = 1e6                       # Values on excluded rows are never used.
     np.testing.assert_array_equal(det.score(d), full)
     assert np.isnan(full[~clean]).all()
 
 
 
 def test_score_last_equals_the_full_score_for_block_detectors():
-    """The speed test times score_last(); it must give exactly score()[-1]."""
+    """The speed test times score_last(), so it must give exactly score()[-1]."""
     rng = np.random.default_rng(3)
     clean = rng.random(1_000) > 0.1
     df = one_feature(rng.normal(size=1_000), clean)
@@ -374,12 +379,12 @@ def test_changed_rows_ignores_rounding_noise_but_not_real_changes():
     a = rng.normal(size=(50, 3)) * [1.0, 1e6, 1e-3]
     a[5, 0], a[6, 1] = np.nan, -np.inf
     b = a.copy()
-    b[10] += 1e-12 * np.nanmax(np.where(np.isfinite(a), np.abs(a), np.nan), axis=0)   # noise, far below 1e-9
-    b[11, 2] = 0.0 if a[11, 2] != 0 else 1.0         # a real change on the smallest-scale column
-    b[12, 1] += 1e-6 * 1e6                           # small, but well above 1e-9 of the column max
-    b[5, 0] = 0.0                                    # NaN -> value
-    b[20, 0] = np.nan                                # value -> NaN
-    b[6, 1] = 1.0                                    # inf -> value; inf never sets the scale
+    b[10] += 1e-12 * np.nanmax(np.where(np.isfinite(a), np.abs(a), np.nan), axis=0)   # Noise far below 1e-9.
+    b[11, 2] = 0.0 if a[11, 2] != 0 else 1.0         # A real change on the smallest-scale column.
+    b[12, 1] += 1e-6 * 1e6                           # Small, but well above 1e-9 of the column maximum.
+    b[5, 0] = 0.0                                    # NaN becomes a value.
+    b[20, 0] = np.nan                                # A value becomes NaN.
+    b[6, 1] = 1.0                                    # inf becomes a value. inf never sets the scale.
     assert changed_rows(a, b).tolist() == [5, 6, 11, 12, 20]
     assert changed_rows(a, a.copy()).size == 0
 
@@ -395,9 +400,9 @@ def test_rescore_changed_equals_full_rescoring(kind):
         det = fitted_bocpd(df)
     base = det.score(df)
     inj = df.copy()
-    inj.loc[[300, 301, 700], "f_a"] += 5.0                                   # a real change
-    inj.loc[50:, "f_a"] += inj["f_a"].abs().max() * 1e-12                    # rounding-noise-sized drift
+    inj.loc[[300, 301, 700], "f_a"] += 5.0                                   # A real change.
+    inj.loc[50:, "f_a"] += inj["f_a"].abs().max() * 1e-12                    # A drift the size of rounding noise.
     got = rescore_changed(det, base, df, inj)
-    np.testing.assert_array_equal(got[:300], base[:300])                     # noise alone: nothing rescored
-    assert np.allclose(got, det.score(inj), rtol=1e-9, equal_nan=True)      # equal up to the ignored noise
-    assert not np.allclose(got, base, equal_nan=True)                       # the real change got through
+    np.testing.assert_array_equal(got[:300], base[:300])                     # Noise alone means nothing is rescored.
+    assert np.allclose(got, det.score(inj), rtol=1e-9, equal_nan=True)      # Equal, apart from the ignored noise.
+    assert not np.allclose(got, base, equal_nan=True)                       # The real change gets through.
