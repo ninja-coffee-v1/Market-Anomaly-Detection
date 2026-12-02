@@ -46,10 +46,33 @@ def test_depth_withdrawal_removes_the_fraction_and_logs_flows():
     out = apply_injections(raw, one("depth_withdrawal", side="bids", magnitude=0.8), TICK)
     win = slice(T0, T0 + DURATION["depth_withdrawal"])
     for k in range(5):
-        np.testing.assert_allclose(out[f"bids_notional_{k}"].iloc[win], 0.2 * raw[f"bids_notional_{k}"].iloc[win])
+        np.testing.assert_allclose(out[f"bids_notional_{k}"].iloc[win], 0.2 * raw[f"bids_notional_{k}"].iloc[win],
+                                   rtol=0, atol=0.005)              # Rounded to the cent.
     assert (out[[f"asks_notional_{k}" for k in range(15)]] == raw[[f"asks_notional_{k}" for k in range(15)]]).all().all()
-    removed = 0.8 * sum(raw[f"bids_notional_{k}"].iat[T0] for k in range(5))
+    # The pulled flow is exactly what was taken away, so the book and the flows stay consistent.
+    removed = sum(raw[f"bids_notional_{k}"].iat[T0] - out[f"bids_notional_{k}"].iat[T0] for k in range(5))
+    assert removed == pytest.approx(0.8 * sum(raw[f"bids_notional_{k}"].iat[T0] for k in range(5)), abs=0.03)
     assert out["cancel_usd"].iat[T0] == pytest.approx(raw["cancel_usd"].iat[T0] + removed)
+
+
+def test_near_total_collapse_empties_the_best_level_and_widens_the_spread():
+    """What is left is rounded to the cent, so a removal that would leave a dust amount
+    empties the level. The effective spread then widens to the next occupied levels."""
+    raw = synthetic_raw()
+    before = compute_features(raw, TICK)
+    out = apply_injections(raw, one("liquidity_collapse", side="both", magnitude=1 - 1e-10), TICK)
+    win = slice(T0, T0 + DURATION["liquidity_collapse"])
+    assert (out["bids_notional_0"].iloc[win] == 0).all() and (out["asks_notional_0"].iloc[win] == 0).all()
+    after = compute_features(out, TICK)
+    assert (after["f_eff_spread_ticks"].iloc[win] > before["f_eff_spread_ticks"].iloc[win]).all()
+    assert (after["f_best_level_empty"].iloc[win] == 1).all()
+
+
+def test_a_remainder_of_half_a_cent_or_more_keeps_the_level():
+    raw = synthetic_raw()
+    raw.loc[:, "bids_notional_0"] = 1000.0
+    out = apply_injections(raw, one("liquidity_collapse", side="both", magnitude=1 - 1e-5), TICK)
+    assert (out["bids_notional_0"].iloc[T0:T0 + DURATION["liquidity_collapse"]] == 0.01).all()   # $0.01 left
 
 
 def test_trade_burst_hits_the_named_side():

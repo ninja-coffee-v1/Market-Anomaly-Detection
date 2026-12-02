@@ -14,6 +14,9 @@ There are four types, each applied to one randomly chosen side unless stated:
   trade_burst         extra aggressive volume on one side for 5 s.
   liquidity_collapse  the best level on both sides loses a fraction of its
                       depth for 5 s, after which it returns.
+  For both depth types, what is left is rounded to the cent, as the recorder
+  stores notionals, so a near-total removal empties the level and the spread
+  widens, rather than a dust amount keeping the level occupied.
   price_jump          the mid-price and every level price shift by the same
                       whole number of ticks (the closest to the target log
                       return at t0), permanently from t0 to the end of the
@@ -89,6 +92,7 @@ MIN_SPACING_S = 900      # At least 15 minutes between injections within a repli
 POST_WINDOW = 60         # Rows after the window that must stay in the same segment.
 DEPTH_LOOKBACK = 600     # Rows of history that define the book's "normal" depth.
 MAX_FRACTION = 1.0       # "Extreme" may empty the levels entirely, which is a real book state.
+CENT_DECIMALS = 2        # The recorder stores notionals to the cent, so injected depth is rounded the same way.
 SPLIT_SEED = {"validation": 1, "test": 2}   # Fixed here, as Python's hash() changes on every run.
 
 
@@ -260,8 +264,14 @@ def apply_injections(raw: pd.DataFrame, log: pd.DataFrame, tick: float) -> pd.Da
         rows = slice(t0, t0 + inj.n_rows)
         if inj.type in ("depth_withdrawal", "liquidity_collapse"):
             cols = _depth_cols(inj.type, inj.side)
-            removed = out.loc[out.index[rows], cols].to_numpy() * inj.magnitude
-            out.loc[out.index[rows], cols] = out.loc[out.index[rows], cols].to_numpy() - removed
+            before = out.loc[out.index[rows], cols].to_numpy()
+            # What is left is rounded to the cent, as the recorder stores notionals. A near-total
+            # removal therefore empties the level (less than half a cent becomes 0), so the spread
+            # widens as it would in a real collapse, rather than a dust amount keeping the level
+            # occupied (NOTES.md Step 23).
+            after = np.round(before * (1 - inj.magnitude), CENT_DECIMALS)
+            removed = before - after
+            out.loc[out.index[rows], cols] = after
             out.loc[out.index[t0], "cancel_usd"] += removed[0].sum()               # The depth is pulled.
             out.loc[out.index[t0 + inj.n_rows], "limit_usd"] += removed[-1].sum()  # The depth returns.
         elif inj.type == "trade_burst":

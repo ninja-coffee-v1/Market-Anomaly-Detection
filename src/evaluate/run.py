@@ -212,7 +212,10 @@ def synthetic(raw, feats, t, eval_mask, tick, dets, thresholds, base_scores, log
     workers > 1, the injected copies run in separate processes, and the results
     are combined in the same sorted order as a serial run, so the output is
     identical (this was checked, NOTES.md Step 20)."""
-    state = {"raw": raw, "feats": feats, "t": t, "tick": tick, "dets": dets, "thresholds": thresholds,
+    # Workers only compare the f_ columns (rescore_changed), so only those are sent. Sending the whole
+    # table, text columns included, once failed to reach a worker intact (NOTES.md Step 23).
+    f_cols = [c for c in feats.columns if c.startswith("f_")]
+    state = {"raw": raw, "feats": feats[f_cols], "t": t, "tick": tick, "dets": dets, "thresholds": thresholds,
              "base_scores": base_scores, "src_row": feats["src_row"].to_numpy(),
              "valid": feats["score_point"].to_numpy() & eval_mask}
     keys = ["replicate"] + (["factor"] if "factor" in log.columns else [])
