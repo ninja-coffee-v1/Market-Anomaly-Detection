@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Market Anomaly Detection
 
 This project asks whether unusual states of a cryptocurrency limit order book
