@@ -256,6 +256,3 @@ The data checks in `src/checks/` can be run in the same way, for example
 period unless it is asked for explicitly with `--split test --final` and the
 code and design are committed, and every use of it is logged with the commit
 hash.
-=======
-# Market-Anomaly-Detection
-Project write up to be added on completion, for current aims please see docs\DESIGN.md
