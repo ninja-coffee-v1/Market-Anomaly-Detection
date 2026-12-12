@@ -259,4 +259,3 @@ hash.
 =======
 # Market-Anomaly-Detection
 Project write up to be added on completion, for current aims please see docs\DESIGN.md
->>>>>>> c4cc81b4d3b5e98819d2b4ee0408f0c5b6e557dd
